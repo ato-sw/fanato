@@ -9,7 +9,7 @@ A single observation is useful. You can report a problem even if you can’t rep
 ## What helps us diagnose a bug
 
 - **What happened?** Copy the exact message under **Adaptive cooling**. Describe what you expected, what you were doing and how long the problem lasted. Mention whether it followed an update, a restart or waking your Mac.
-- **Which Mac?** In the Apple menu, open **About This Mac** and type the model, chip and macOS version. In Finder, select Fanato in Applications and press **⌘I** for the app version. Include the build number if you know it.
+- **Which Mac?** In the Apple menu, open **About This Mac** and type the model, chip and macOS version. Include Fanato’s version and build number from the menu bar panel next to **Check Now**. On older versions, select Fanato in Finder and press **⌘I**.
 - **Which settings?** For cooling issues, include CPU or GPU, Target, Full speed and whether adaptive cooling was on. Mention any helper approval prompt or other fan utility in use.
 
 ## If the fans or temperatures looked wrong

@@ -1,3 +1,4 @@
+import AtoUpdates
 import FanatoCore
 import ServiceManagement
 import SwiftUI
@@ -86,6 +87,7 @@ struct Panel: View {
                 .toggleStyle(.checkbox).font(.callout).tint(coral)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .help("Show the selected CPU or GPU average next to Fanato’s icon")
+            UpdateFooter(updates: model.updates, installBlocker: model.updateBlocker)
         }
         .padding(20).frame(width: 318)
     }
@@ -98,6 +100,79 @@ struct Panel: View {
         if model.waitingForFans { return "Waiting for fans" }
         if model.state.enabled { return model.state.decision == nil ? "Starting…" : "Fanato controls the fans" }
         return "Monitoring only"
+    }
+}
+
+private struct UpdateFooter: View {
+    @Bindable var updates: UpdateModel
+    let installBlocker: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 9) {
+                Text("Version \(updates.currentVersion) (\(updates.currentBuild))")
+                    .monospacedDigit().foregroundStyle(.secondary)
+                Button(updates.isChecking ? "Checking…" : "Check Now") { updates.checkNow() }
+                    .buttonStyle(.borderless)
+                    .disabled(updates.isChecking || updates.isInstalling)
+                    .help("Check GitHub for a new version of Fanato")
+                Spacer(minLength: 0)
+                if let checked = updates.lastChecked, updates.availableUpdate == nil,
+                   !updates.isChecking, updates.errorMessage == nil,
+                   Calendar.current.isDateInToday(checked) {
+                    ViewThatFits(in: .horizontal) {
+                        Text("Up to date").font(.caption)
+                        Image(systemName: "checkmark.circle").accessibilityLabel("Up to date")
+                    }.foregroundStyle(.secondary)
+                }
+                Menu("Update settings", systemImage: "gearshape") {
+                    Toggle("Check for updates weekly", isOn: $updates.checksAutomatically)
+                    Toggle("Notify me about updates", isOn: Binding(
+                        get: { updates.notificationsEnabled }, set: updates.setNotificationsEnabled
+                    ))
+                    if let checked = updates.lastChecked {
+                        Divider()
+                        Text("Last checked \(checked.formatted(date: .abbreviated, time: .shortened))")
+                    }
+                }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).labelStyle(.iconOnly)
+                .fixedSize().help("Update settings")
+            }
+            if let release = updates.availableUpdate {
+                HStack(spacing: 8) {
+                    if updates.canInstall {
+                        Link(destination: release.releaseURL) {
+                            Label("\(release.version) available", systemImage: "arrow.up.right.square")
+                        }
+                        .help("View release notes and downloads on GitHub")
+                    } else {
+                        Text("\(release.version) available").fontWeight(.medium)
+                    }
+                    Spacer(minLength: 0)
+                    if let retry = updates.retryRelaunch {
+                        Button("Retry Restart", action: retry).controlSize(.small)
+                    } else if updates.isInstalling {
+                        ProgressView().controlSize(.mini)
+                        Text("Installing…")
+                    } else if updates.canInstall {
+                        Button("Install & Restart") { updates.install() }
+                            .buttonStyle(.borderedProminent).controlSize(.small)
+                            .disabled(updates.isChecking || installBlocker != nil)
+                            .help("Install \(release.version) and restart Fanato")
+                    } else {
+                        Link("View on GitHub", destination: release.releaseURL)
+                    }
+                }
+                if updates.retryRelaunch != nil {
+                    Text("The update is ready. Fanato needs to quit to finish installing.")
+                }
+            }
+            if updates.canInstall, let installBlocker { Text(installBlocker) }
+            if let message = updates.errorMessage, message != installBlocker { Text(message) }
+            if let message = updates.notificationMessage { Text(message).foregroundStyle(.secondary) }
+        }
+        .font(.callout).fixedSize(horizontal: false, vertical: true)
+        .disabled(updates.isDemo)
     }
 }
 

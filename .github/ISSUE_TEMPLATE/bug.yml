@@ -23,7 +23,7 @@ body:
     id: setup
     attributes:
       label: Mac model, chip, macOS version and Fanato version
-      description: Check **About This Mac**. For Fanato, select the app in Finder and press **⌘I**. Include the build number if known.
+      description: Check **About This Mac**. Include Fanato’s version and build next to **Check Now**. On older versions, select the app in Finder and press **⌘I**.
       placeholder: MacBook Pro, M2 Max, macOS 27.3, Fanato 1.0.0 (build 16)
     validations:
       required: true

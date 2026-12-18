@@ -29,6 +29,8 @@ jobs:
           tag=v1.0.0
           if [[ $GITHUB_REF_TYPE == tag ]]; then tag=$GITHUB_REF_NAME; fi
           Scripts/build.sh --preview "$tag"
+          dist/preview/Fanato.app/Contents/MacOS/Fanato --snapshot "$RUNNER_TEMP/preview.png"
+          test -s "$RUNNER_TEMP/preview.png"
           Scripts/dmg.sh --preview "$tag"
           cd dist/preview
           shasum -a 256 -c "Fanato-$tag-preview.dmg.sha256"
@@ -57,6 +59,8 @@ jobs:
             echo "::notice::$message"
             exit 0
           fi
+          # Historic releases used local build numbers above the workflow counter.
+          echo "FANATO_BUILD_NUMBER=$((1000 + GITHUB_RUN_NUMBER))" >> "$GITHUB_ENV"
           echo 'enabled=true' >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v6
         if: steps.config.outputs.enabled == 'true'
@@ -118,7 +122,12 @@ jobs:
           hdiutil verify -nocache "$dmg"
           codesign --verify --strict "$dmg"
           spctl --assess --type open --context context:primary-signature --verbose "$dmg"
-      - name: Attach verified disk image and checksum to a draft
+      - name: Sign the stapled disk image and appcast for Sparkle
+        if: steps.config.outputs.enabled == 'true'
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+        run: Scripts/appcast.sh "$GITHUB_REF_NAME"
+      - name: Attach verified disk image, checksum and appcast to a draft
         if: steps.config.outputs.enabled == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -138,12 +147,12 @@ jobs:
               [.[][] | select(.tag_name == $tag)] |
               if length == 0 then "create"
               elif length != 1 or (.[0].draft != true) then error("Expected a single draft for this tag")
-              elif any(.[0].assets[]; .name == $dmg or .name == ($dmg + ".sha256"))
-                then error("Review existing draft assets before replacing the disk image and checksum")
+              elif any(.[0].assets[]; .name == $dmg or .name == ($dmg + ".sha256") or .name == "appcast.xml")
+                then error("Review existing draft assets before replacing the disk image, checksum and appcast")
               else "upload" end')
           if [[ $action == create ]]; then
-            gh release create "$tag" "$dmg" "$dmg.sha256" --draft --verify-tag \
+            gh release create "$tag" "$dmg" "$dmg.sha256" appcast.xml --draft --verify-tag \
               --title "Fanato ${tag#v}" --generate-notes
           else
-            gh release upload "$tag" "$dmg" "$dmg.sha256"
+            gh release upload "$tag" "$dmg" "$dmg.sha256" appcast.xml
           fi

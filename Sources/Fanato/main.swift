@@ -29,6 +29,11 @@ import SwiftUI
         center.addObserver(self, selector: #selector(refreshMotion),
                            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
         model.resume()
+        model.updates.onNotificationClick = { [weak self] in
+            self?.model.showingDiagnostics = false
+            self?.panel.reopen()
+        }
+        model.updates.start()
         observeFans()
         if model.demo { toggle() }
     }
@@ -121,7 +126,10 @@ import SwiftUI
     }
 
     @objc private func sleep() { model.suspend() }
-    @objc private func wake() { model.resume() }
+    @objc private func wake() {
+        model.resume()
+        model.updates.start()
+    }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         model.beginQuit()
@@ -133,11 +141,18 @@ import SwiftUI
                 let alert = NSAlert()
                 alert.alertStyle = .critical
                 alert.messageText = "Fanato couldn’t confirm automatic fan control."
-                alert.informativeText = "Stop heavy workloads and check that macOS has resumed automatic fan control before continuing. Quitting stops monitoring."
                 alert.addButton(withTitle: "Keep Monitoring")
-                alert.addButton(withTitle: "Quit Anyway")
+                // A staged update may install on quit. Never override an
+                // unconfirmed handoff while an installation is in progress.
+                let installing = model.updates.isInstalling
+                if installing {
+                    alert.informativeText = "Fanato needs to stay open until the update stops. Check fan modes in Diagnostics before trying again."
+                } else {
+                    alert.informativeText = "Stop heavy workloads and check that macOS has resumed automatic fan control before continuing. Quitting stops monitoring."
+                    alert.addButton(withTitle: "Quit Anyway")
+                }
                 sender.activate()
-                return alert.runModal() == .alertSecondButtonReturn
+                return alert.runModal() == .alertSecondButtonReturn && !installing
             }
             // Never hold up the handoff for disk I/O. Give the final events
             // a bounded opportunity to reach disk once control has ended.
@@ -149,6 +164,7 @@ import SwiftUI
 
     func applicationWillTerminate(_ notification: Notification) {
         model.willTerminate()
+        model.updates.stop()
     }
 }
 

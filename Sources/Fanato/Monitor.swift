@@ -1,3 +1,4 @@
+import AtoUpdates
 import FanatoCore
 import OSLog
 import ServiceManagement
@@ -68,6 +69,18 @@ private extension Decision {
     private static let log = Logger(subsystem: FanatoID.app, category: "cooling")
     let demo: Bool
     let signed: Bool
+    @ObservationIgnored private(set) lazy var updates: UpdateModel = {
+        let owner = "ato-sw", repository = "fanato"
+        let installer = SparkleInstaller(
+            owner: owner, repository: repository, archiveName: { "Fanato-\($0).dmg" },
+            prepareForRelaunch: { [weak self] in
+                guard let self else { throw CancellationError() }
+                try await self.prepareForUpdate()
+            },
+            relaunchCancelled: { [weak self] in self?.cancelUpdateRestart() }
+        )
+        return UpdateModel(owner: owner, repository: repository, installer: installer, isDemo: demo)
+    }()
     private let preferences: UserDefaults?
     let coolingLog: CoolingLog?
     @ObservationIgnored private var logEpoch = UUID()
@@ -150,6 +163,7 @@ private extension Decision {
     private var replyTimeout: Task<Void, Never>?
     private var generation: UUID?
     private var quitting = false
+    private var restartingForUpdate = false
     private static let resumeKey = "resumeAdaptiveCooling"
     private static let resumeOwnerKey = "resumeAdaptiveCoolingOwner"
     private var resumeOwner: String?
@@ -421,6 +435,30 @@ private extension Decision {
         quitting = false
         resume()
         return false
+    }
+
+    // Sparkle calls this after extraction. Keep cooling active throughout the
+    // download, then use the same confirmed handoff as a clean user quit.
+    func prepareForUpdate() async throws {
+        guard !quitting else { throw CancellationError() }
+        guard await shouldQuit(confirm: { false }) else { throw UnconfirmedHandoff() }
+        restartingForUpdate = true
+    }
+
+    var updateBlocker: String? { uncertain ? UnconfirmedHandoff().errorDescription : nil }
+
+    private struct UnconfirmedHandoff: LocalizedError {
+        var errorDescription: String? {
+            "Update blocked. Wait until all fans show Auto in Diagnostics. Then quit and reopen Fanato to try again."
+        }
+    }
+
+    func cancelUpdateRestart() {
+        guard restartingForUpdate else { return }
+        restartingForUpdate = false
+        relaunch = .none
+        quitting = false
+        resume()
     }
 
     func willTerminate() {

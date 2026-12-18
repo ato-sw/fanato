@@ -36,17 +36,24 @@ else
 fi
 
 verify_app() {
-    local app=$1 info=$1/Contents/Info.plist actual build helper apps
+    local app=$1 info=$1/Contents/Info.plist actual build helper apps expected
+    local framework=$1/Contents/Frameworks/Sparkle.framework
     helper="$app/Contents/Library/LaunchServices/$id.Helper"
     actual=$(plutil -extract CFBundleShortVersionString raw -expect string "$info")
     [[ $actual == "$version" ]] || fail "Expected app version $version, found $actual"
     build=$(plutil -extract CFBundleVersion raw -expect string "$info")
     [[ $build =~ ^[1-9][0-9]*$ ]] || fail "Invalid build number $build"
-    if [[ -n ${GITHUB_RUN_NUMBER:-} && $build != "$GITHUB_RUN_NUMBER" ]]; then
-        fail "Expected build $GITHUB_RUN_NUMBER, found $build"
+    expected=${FANATO_BUILD_NUMBER:-${GITHUB_RUN_NUMBER:-}}
+    if [[ -n $expected && $build != "$expected" ]]; then
+        fail "Expected build $expected, found $build"
     fi
-    apps=$(find "$app" -iname '*.app')
-    [[ $apps == "$app" ]] || fail 'Unexpected nested app'
+    # Sparkle ships one updater and a symlink to it. Reject every other .app.
+    apps=$(find "$app" -iname '*.app' ! -path "$app" ! -path "$framework/Updater.app" \
+        ! -path "$framework/Versions/B/Updater.app")
+    [[ -z $apps && $(readlink "$framework/Updater.app") == Versions/Current/Updater.app &&
+        $(readlink "$framework/Versions/Current") == B && ! -L $framework/Versions/B/Updater.app ]] ||
+        fail 'Unexpected nested app'
+    codesign --verify --strict -R="identifier \"org.sparkle-project.Sparkle.Updater\"$requirement" "$framework/Updater.app"
     codesign --verify --strict -R="identifier \"$id.Helper\"$requirement" "$helper"
     codesign --verify --deep --strict -R="identifier \"$id\"$requirement" "$app"
     if [[ $mode == release ]]; then

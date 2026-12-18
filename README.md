@@ -34,10 +34,16 @@ Switch off cooling or quit Fanato to return control to macOS. After a clean quit
 
 If you see **Fan control unconfirmed**, stop heavy work and check **Diagnostics**. Verify that every fan shows **Auto** before trying again.
 
+## Updates
+
+Open Fanato in the menu bar to see the installed version and build number. Choose **Check Now** to look for a newer release on GitHub. Fanato also checks weekly while it’s running. The gear next to the version lets you turn weekly checks off or opt into macOS notifications. Checks never include cooling data or logs.
+
+New versions appear in the panel even if you leave macOS notifications off. Choose **Install & Restart** when you’re ready. Fanato verifies the update and hands cooling back to macOS before restarting. If you’re on 1.0.0, [download the latest DMG](https://github.com/ato-sw/fanato/releases/latest) to get the updater.
+
 ## Feedback and support
 
 [Share feedback](https://github.com/ato-sw/fanato/issues/new?template=feedback.yml) or [report a bug](https://github.com/ato-sw/fanato/issues/new?template=bug.yml). If the fans behaved unexpectedly, our [reporting guide](docs/reporting-issues.md) shows which readings to include and what to keep private.
 
 ## Development
 
-[Build from source](docs/release.md#local-builds) · [How cooling works](docs/design.md) · [Hardware testing](docs/hardware-validation.md) · [Releases](docs/release.md) · [MIT license](LICENSE) © 2026 Ato LLC
+[Build from source](docs/release.md#local-builds) · [How cooling works](docs/design.md) · [Hardware testing](docs/hardware-validation.md) · [Releases](docs/release.md) · [Reuse the updater](docs/updates.md) · [MIT license](LICENSE) © 2026 Ato LLC
