@@ -1,0 +1,1035 @@
+import Foundation
+import FanatoCore
+import Testing
+@testable import Fanato
+
+@Test @MainActor func menuTemperatureFollowsSelectedAverageWithoutStartingControl() async {
+    let model = Monitor(demo: true)
+    #expect(model.statusTemperature == nil)
+    model.showTemperature = true
+    #expect(model.statusTemperature?.text == "62°")
+    #expect(model.statusTemperature?.accessibilityLabel.contains("CPU average") == true)
+    model.settings.sensor = .gpu
+    #expect(model.statusTemperature?.text == "49°")
+    let sample = Snapshot(temperatures: [.gpu: 99.6], fans: [], peaks: [.gpu: 105])
+    await model.readSample { sample }
+    #expect(model.statusTemperature?.text == "100°")
+    #expect(model.statusTemperature?.accessibilityLabel == "Fanato, GPU average, 100 degrees Celsius")
+    model.settings.sensor = .cpu
+    #expect(model.statusTemperature?.text == "—")
+    #expect(model.statusTemperature?.accessibilityLabel.contains("unavailable") == true)
+    model.showTemperature = false
+    #expect(model.statusTemperature == nil)
+    #expect(!model.state.enabled)
+}
+
+@Test @MainActor func menuPersistsDisplayAndBothTemperaturesSeparatelyFromControl() throws {
+    let name = "FanatoMenuTests." + UUID().uuidString
+    let store = try #require(UserDefaults(suiteName: name))
+    defer { store.removePersistentDomain(forName: name) }
+    let model = Monitor(demo: true, preferences: store)
+    #expect(!model.showTemperature)
+    #expect(model.settings.target == 70 && model.settings.fullSpeed == 90)
+    model.start()
+    model.settings.sensor = .gpu
+    model.settings.setTarget(81)
+    model.settings.setFullSpeed(99)
+    model.showTemperature = true
+    let restored = Monitor(demo: true, preferences: store)
+    #expect(restored.statusTemperature?.text == "49°")
+    #expect(restored.settings == Settings(sensor: .gpu, target: 81, fullSpeed: 99))
+    #expect(!restored.state.enabled)
+    restored.showTemperature = false
+    #expect(!Monitor(demo: true, preferences: store).showTemperature)
+}
+
+@Test @MainActor func menuDemoWake() {
+    let model = Monitor(demo: true)
+    let initial = model.sample
+    #expect(initial != nil)
+    model.start()
+    #expect(model.state.enabled)
+    model.suspend()
+    model.resume()
+    #expect(!model.state.enabled)
+    #expect(model.sample == initial)
+}
+
+@MainActor private final class FakeLink: NSObject, HelperLink, @preconcurrency FanatoXPC {
+    var proxy: FanatoXPC? { self }
+    var lost: (@Sendable () -> Void)?
+    var reply: ((Data) -> Void)?
+    var stopped: ((String?) -> Void)?
+    var invalidated = false
+    var updates = 0
+    var request: Data?
+
+    func activate(onLoss: @escaping @Sendable () -> Void) { lost = onLoss }
+    func invalidate() { invalidated = true }
+    func update(_ request: Data, withReply reply: @escaping (Data) -> Void) {
+        self.request = request
+        updates += 1
+        self.reply = reply
+    }
+    func stop(withReply reply: @escaping (String?) -> Void) { stopped = reply }
+}
+
+@MainActor private func waitUntil(_ completed: () -> Bool) async {
+    let deadline = ContinuousClock.now + .seconds(3)
+    while !completed(), ContinuousClock.now < deadline { await Task.yield() }
+    #expect(completed())
+}
+
+@MainActor private struct RelaunchPreferences {
+    private let name: String
+    let store: UserDefaults
+    var armed: Bool { store.bool(forKey: "resumeAdaptiveCooling") }
+
+    init() throws {
+        let name = "FanatoRelaunchTests." + UUID().uuidString
+        self.name = name
+        store = try #require(UserDefaults(suiteName: name))
+    }
+
+    func clear() { store.removePersistentDomain(forName: name) }
+
+    func launch(_ link: FakeLink, timeout: Duration = .seconds(5),
+                now: @escaping @MainActor () -> ContinuousClock.Instant = { .now }) -> Monitor {
+        Monitor(demo: true, helperTimeout: timeout, preferences: store, demoLink: { link }, now: now)
+    }
+
+    func arm() throws {
+        let settings = Settings(sensor: .cpu, target: 68, fullSpeed: 90)
+        store.set(try JSONEncoder().encode(settings), forKey: "settings")
+        store.set(true, forKey: "resumeAdaptiveCooling")
+    }
+}
+
+@MainActor private func confirmFanCommand(_ model: Monitor, _ link: FakeLink) async throws {
+    await model.readSample { thermalSample(67) }
+    let reply = try #require(link.reply)
+    let decision = Decision(baseline: 40, rpms: [2250])
+    reply(try JSONEncoder().encode(ControlReply(decision: decision, error: nil)))
+    await waitUntil { model.state.decision == decision }
+}
+
+@Test @MainActor func menuRelaunchRequiresConfirmedHandoffAndFreshReadings() async throws {
+    let prefs = try RelaunchPreferences()
+    defer { prefs.clear() }
+    let settings = Settings(sensor: .gpu, target: 66, fullSpeed: 92)
+    for launch in 1...3 {
+        let link = FakeLink()
+        let model = prefs.launch(link)
+        #expect(!model.state.enabled && link.lost == nil && !prefs.armed)
+        #expect(model.resumePending == (launch > 1))
+        await model.readSample { thermalSample(61) }
+        if launch == 1 {
+            #expect(!model.state.enabled)
+            model.settings = settings
+            model.start()
+        }
+        #expect(!model.resumePending && model.state.enabled && link.updates == 0)
+        try await confirmFanCommand(model, link)
+        let request = try #require(link.request)
+        let payload = try JSONDecoder().decode(CoolingRequest.self, from: request)
+        #expect(payload.settings == settings)
+        #expect(!prefs.armed)
+
+        // Turning off before quit cancels the next launch even with stop in flight.
+        if launch == 3 { model.stop() }
+        let quit = Task { await model.shouldQuit { false } }
+        await waitUntil { link.stopped != nil }
+        #expect(model.stopping && !model.state.enabled && !prefs.armed)
+        link.stopped?(nil)
+        let accepted = await quit.value
+        #expect(accepted && link.invalidated && !model.uncertain && !prefs.armed)
+        model.willTerminate()
+        #expect(prefs.armed == (launch < 3))
+    }
+    let last = FakeLink()
+    let off = prefs.launch(last)
+    await off.readSample { thermalSample(61) }
+    #expect(!off.state.enabled && last.lost == nil && off.settings == settings)
+}
+
+@Test(arguments: ["off", "sensor", "lost"], ["beforeStart", "duringControl", "afterStop"])
+@MainActor func menuRelaunchClearsStaleRequestsFromOverlappingInstances(
+    _ cause: String, _ firstExit: String
+) async throws {
+    let prefs = try RelaunchPreferences()
+    defer { prefs.clear() }
+    let firstLink = FakeLink()
+    let first = prefs.launch(firstLink)
+    first.start()
+    try await confirmFanCommand(first, firstLink)
+    let quit = Task { await first.shouldQuit { false } }
+    await waitUntil { firstLink.stopped != nil }
+    firstLink.stopped?(nil)
+    let approved = await quit.value
+    #expect(approved && firstLink.invalidated && !prefs.armed)
+
+    // A second copy opens after handoff but before the first app terminates.
+    let link = FakeLink()
+    let second = prefs.launch(link)
+    if firstExit == "beforeStart" {
+        first.willTerminate()
+        #expect(prefs.armed)
+    }
+    // Loss also covers a session that never edits its settings.
+    if cause != "lost" { second.settings = Settings(sensor: .gpu, target: 67, fullSpeed: 93) }
+    let expectedSettings = second.settings
+    second.start()
+    try await confirmFanCommand(second, link)
+    #expect(!prefs.armed)
+    if firstExit == "duringControl" {
+        first.willTerminate()
+        #expect(!prefs.armed)
+    }
+    switch cause {
+    case "off": second.stop()
+    case "sensor": await second.readSample { nil }
+    default: link.lost?()
+    }
+    await waitUntil { !second.state.enabled }
+    #expect(!prefs.armed)
+    if cause != "lost" {
+        await waitUntil { link.stopped != nil }
+        link.stopped?(nil)
+    }
+    let accepted = await second.shouldQuit { true }
+    #expect(accepted && link.invalidated)
+    if firstExit == "afterStop" {
+        // A delayed termination must not overwrite the later Off or fault.
+        first.willTerminate()
+        #expect(!prefs.armed)
+    }
+    second.willTerminate()
+    #expect(!prefs.armed)
+    let next = prefs.launch(FakeLink())
+    await next.readSample { thermalSample(61) }
+    #expect(!next.resumePending && !next.state.enabled && next.settings == expectedSettings)
+}
+
+@Test @MainActor func menuRelaunchPreservesCleanEarlyQuitAndIsolatesDemo() async throws {
+    let prefs = try RelaunchPreferences()
+    defer { prefs.clear() }
+    try prefs.arm()
+    let demo = Monitor(demo: true, preferences: prefs.store)
+    await demo.readSample { thermalSample(66) }
+    #expect(!demo.resumePending && !demo.state.enabled)
+    demo.start()
+    demo.stop()
+    demo.beginQuit()
+    demo.willTerminate()
+    #expect(prefs.armed)
+
+    let link = FakeLink()
+    let model = prefs.launch(link)
+    #expect(model.resumePending && !prefs.armed)
+    let reader = BlockedReader()
+    let poll = Task { await model.readSample { await reader.read() } }
+    await waitUntil { reader.pending != nil }
+    model.beginQuit()
+    reader.pending?.resume(returning: thermalSample(63))
+    await poll.value
+    #expect(link.lost == nil && !model.state.enabled)
+    model.willTerminate()
+    #expect(prefs.armed)
+
+    let starting = prefs.launch(link)
+    await starting.readSample { thermalSample(66) }
+    #expect(starting.state.enabled && link.updates == 0)
+    let quit = Task { await starting.shouldQuit { false } }
+    await waitUntil { link.stopped != nil }
+    link.stopped?(nil)
+    let accepted = await quit.value
+    #expect(accepted && link.invalidated && !prefs.armed)
+    starting.willTerminate()
+    #expect(prefs.armed)
+}
+
+@Test(arguments: ["invalidSettings", "missingSettings", "invalidFlag", "missingSample", "missingGPU",
+                  "noFans", "sleep", "off"])
+@MainActor func menuRelaunchCannotRetryARejectedOrCancelledStart(_ cause: String) async throws {
+    let prefs = try RelaunchPreferences()
+    defer { prefs.clear() }
+    try prefs.arm()
+    if cause == "invalidSettings" { prefs.store.set(Data("{}".utf8), forKey: "settings") }
+    if cause == "missingSettings" { prefs.store.removeObject(forKey: "settings") }
+    if cause == "invalidFlag" { prefs.store.set("true", forKey: "resumeAdaptiveCooling") }
+    let link = FakeLink()
+    let model = prefs.launch(link)
+    switch cause {
+    case "missingSample": await model.readSample { nil }
+    case "missingGPU":
+        await model.readSample { Snapshot(temperatures: [.cpu: 64], fans: thermalSample(62).fans) }
+    case "noFans": await model.readSample { Snapshot(temperatures: [.cpu: 64, .gpu: 60], fans: []) }
+    case "sleep": model.suspend()
+    case "off": model.stop()
+    default: break
+    }
+    for _ in 0..<3 { await model.readSample { thermalSample(62) } }
+    #expect(!model.resumePending && !model.state.enabled && link.lost == nil)
+    model.beginQuit()
+    model.willTerminate()
+    #expect(!prefs.armed)
+}
+
+@Test(arguments: ["accepted", "rejected", "malformed", "late"])
+@MainActor func menuRelaunchRequiresAnyOutstandingCommandToSucceedBeforeStop(_ outcome: String) async throws {
+    let prefs = try RelaunchPreferences()
+    defer { prefs.clear() }
+    let link = FakeLink()
+    let model = prefs.launch(link)
+    model.start()
+    try await confirmFanCommand(model, link)
+    await model.readSample { thermalSample(71) }
+    #expect(link.updates == 2)
+    let reply = try #require(link.reply)
+    let decision = Decision(baseline: 40, rpms: [2500])
+    let success = try JSONEncoder().encode(ControlReply(decision: decision, error: nil))
+    let quit = Task { await model.shouldQuit { false } }
+    await waitUntil { link.stopped != nil }
+    switch outcome {
+    case "accepted": reply(success)
+    case "rejected": reply(try JSONEncoder().encode(ControlReply(decision: nil, error: "Mode changed")))
+    case "malformed": reply(Data())
+    default: break
+    }
+    await Task.yield()
+    link.stopped?(nil)
+    let accepted = await quit.value
+    #expect(accepted && link.invalidated && !prefs.armed)
+    if outcome == "late" {
+        reply(success)
+        await Task.yield()
+    }
+    #expect(model.state.decision == nil && !model.state.enabled)
+    model.willTerminate()
+    #expect(prefs.armed == (outcome == "accepted"))
+    if prefs.armed {
+        let fresh = prefs.launch(FakeLink())
+        #expect(fresh.resumePending && fresh.settings == model.settings)
+    }
+}
+
+@Test(arguments: ["failure", "cancel", "revoked", "pressure", "lost", "timeout", "stale"])
+@MainActor func menuRelaunchCannotArmAfterAnInterruptedQuit(_ cause: String) async throws {
+    let prefs = try RelaunchPreferences()
+    defer { prefs.clear() }
+    let link = FakeLink()
+    var instant = ContinuousClock.now
+    let model = prefs.launch(link, timeout: cause == "timeout" ? .milliseconds(250) : .seconds(5),
+                             now: { instant })
+    model.start()
+    try await confirmFanCommand(model, link)
+    if cause == "stale" { instant += .seconds(6) }
+    let quit = Task { await model.shouldQuit { cause != "cancel" } }
+    await waitUntil { link.stopped != nil }
+    switch cause {
+    case "revoked": link.stopped?(Session.revokedMessage)
+    case "pressure": link.stopped?(Session.pressureMessage)
+    case "lost": link.lost?()
+    case "stale": link.stopped?(nil)
+    case "timeout": break
+    default: link.stopped?("Handoff failed")
+    }
+    let accepted = await quit.value
+    #expect(accepted == (cause != "cancel"))
+    #expect(link.invalidated && !model.state.enabled)
+    link.stopped?(nil)
+    await Task.yield()
+    if accepted { model.willTerminate() }
+    #expect(!prefs.armed)
+}
+
+@Test(arguments: ["starting", "sensor", "sleep", "lost", "rejected"])
+@MainActor func menuRelaunchDoesNotRestoreStoppedOrUnconfirmedSessions(_ cause: String) async throws {
+    let prefs = try RelaunchPreferences()
+    defer { prefs.clear() }
+    let link = FakeLink()
+    let model = prefs.launch(link)
+    model.start()
+    if cause != "starting" { try await confirmFanCommand(model, link) }
+    await model.readSample { thermalSample(67) }
+    switch cause {
+    case "sensor": await model.readSample { nil }
+    case "sleep": model.suspend()
+    case "lost": link.lost?()
+    case "rejected": link.reply?(try JSONEncoder().encode(ControlReply(decision: nil, error: "Mode changed")))
+    default: break
+    }
+    if cause != "starting" { await waitUntil { !model.state.enabled } }
+    let quit = Task { await model.shouldQuit { true } }
+    if cause != "lost" {
+        await waitUntil { link.stopped != nil }
+        let stale = ControlReply(decision: Decision(baseline: 40, rpms: [2250]), error: nil)
+        link.reply?(try JSONEncoder().encode(stale))
+        link.stopped?(nil)
+    }
+    let accepted = await quit.value
+    #expect(accepted && !model.state.enabled && model.state.decision == nil)
+    model.willTerminate()
+    #expect(!prefs.armed)
+}
+
+private struct MenuLogRow: Decodable {
+    struct Sample: Decodable {
+        struct Values: Decodable {
+            let mean: Double?
+            let peak: Double?
+            let key: String?
+        }
+        let cpu: Values
+    }
+    let event: String
+    let timestamp: String
+    let session: UUID?
+    let settings: Settings
+    let reason: String?
+    let thermal: String
+    let latencyMS: Double?
+    let sample: Sample?
+    let decision: Decision?
+    let traceAvailable: Bool?
+}
+
+@MainActor private func temporaryCoolingLog(byteLimit: Int = 16 * 1024 * 1024) -> CoolingLog {
+    // Use a physical parent. The log writer rejects symlinks such as /tmp.
+    let parent = URL(filePath: "/private/tmp", directoryHint: .isDirectory)
+    return CoolingLog(directory: parent.appendingPathComponent(UUID().uuidString), byteLimit: byteLimit)
+}
+
+@MainActor private func rows(in log: CoolingLog) async throws -> [MenuLogRow] {
+    await log.flush()
+    #expect(log.error == nil)
+    let data = try Data(contentsOf: log.directory.appendingPathComponent("cooling.jsonl"))
+    return try data.split(separator: 0x0A).map { try JSONDecoder().decode(MenuLogRow.self, from: $0) }
+}
+
+@Test @MainActor func menuLogsRequestContextAndHelperTraceEvenWhenUIChanges() async throws {
+    let log = temporaryCoolingLog()
+    defer { try? FileManager.default.removeItem(at: log.directory) }
+    let link = FakeLink()
+    var clock = ContinuousClock.now
+    let model = Monitor(demo: true, coolingLog: log, demoLink: { link }, now: { clock })
+    let settings = Settings(sensor: .cpu, target: 68, fullSpeed: 90)
+    model.settings = settings
+    model.logCoolingData = true
+    model.start()
+    let app = Snapshot(temperatures: [.cpu: 67, .gpu: 45], fans: thermalSample(45).fans,
+                       hottestKeys: [.cpu: "Tp01"], peaks: [.cpu: 76, .gpu: 50])
+    await model.readSample { app }
+    var controller = Controller()
+    let helper = Snapshot(temperatures: [.cpu: 69, .gpu: 46], fans: app.fans,
+                          hottestKeys: [.cpu: "Tp0A"], peaks: [.cpu: 91, .gpu: 50])
+    let decision = try controller.step(snapshot: helper, settings: settings, now: 0)
+    let reply = try JSONEncoder().encode(ControlReply(decision: decision, error: nil))
+    model.settings = Settings(sensor: .gpu, target: 75, fullSpeed: 95)
+    clock += .milliseconds(140)
+    await model.readSample { thermalSample(61) }
+    #expect(link.updates == 1)
+    link.reply?(reply)
+    link.reply?(reply)
+    await waitUntil { model.state.pending == nil }
+    #expect(!model.helperDetailUnavailable)
+
+    model.update()
+    link.reply?(Data(#"{"decision":{"baseline":40,"rpms":[2400]}}"#.utf8))
+    await waitUntil { model.state.pending == nil }
+    #expect(model.helperDetailUnavailable)
+    model.stop()
+    link.stopped?(nil)
+    await waitUntil { link.invalidated }
+
+    let records = try await rows(in: log)
+    #expect(records.map(\.event) == ["enabled", "start", "decision", "decision", "stop", "handoff"])
+    let session = try #require(records.first { $0.event == "start" }?.session)
+    #expect(records.dropFirst().allSatisfy { $0.session == session })
+    let decisions = records.filter { $0.event == "decision" }
+    let first = try #require(decisions.first)
+    #expect(first.settings == settings)
+    #expect(first.latencyMS == 140)
+    #expect(!first.timestamp.isEmpty && !first.thermal.isEmpty)
+    #expect(first.sample?.cpu.mean == 67 && first.sample?.cpu.peak == 76)
+    #expect(first.sample?.cpu.key == "Tp01")
+    #expect(first.traceAvailable == true)
+    let trace = try #require(first.decision?.trace)
+    #expect(trace.cpuMean == 69 && trace.cpuPeak == 91 && trace.cpuHottestKey == "Tp0A")
+    #expect(trace.fans.first?.reasons.contains(.fullPeak) == true)
+    #expect(decisions.last?.traceAvailable == false)
+    #expect(decisions.last?.settings == model.settings)
+    #expect(decisions.last?.decision?.rpms == [2400])
+    #expect(records.first { $0.event == "stop" }?.reason == "user")
+}
+
+@Test @MainActor func menuLogsMonitoringOnlyByOptInAndAtBoundedCadence() async throws {
+    let name = "FanatoLogTests." + UUID().uuidString
+    let prefs = try #require(UserDefaults(suiteName: name))
+    let log = temporaryCoolingLog()
+    defer {
+        try? FileManager.default.removeItem(at: log.directory)
+        prefs.removePersistentDomain(forName: name)
+    }
+    var clock = ContinuousClock.now
+    let model = Monitor(demo: true, preferences: prefs, coolingLog: log, now: { clock })
+    #expect(!model.logCoolingData)
+    await model.readSample { thermalSample(45) }
+    await log.flush()
+    #expect(!FileManager.default.fileExists(atPath: log.directory.path))
+    model.logCoolingData = true
+    #expect(Monitor(demo: true, preferences: prefs, coolingLog: log).logCoolingData)
+    #expect(!Monitor(demo: true, preferences: prefs).logCoolingData)
+    for _ in 0..<6 {
+        await model.readSample { thermalSample(55) }
+        clock += .seconds(2)
+    }
+    await model.readSample { nil }
+    await model.readSample { nil }
+    await model.readSample { thermalSample(46) }
+    model.logCoolingData = false
+    clock += .seconds(30)
+    await model.readSample { thermalSample(75) }
+    #expect(!prefs.bool(forKey: "logCoolingData"))
+    let records = try await rows(in: log)
+    #expect(records.map(\.event) == ["enabled", "monitor", "monitor", "failure", "monitor", "disabled"])
+    #expect(records.compactMap(\.reason) == ["sensor"])
+    #expect(records.allSatisfy { $0.session == nil })
+}
+
+@Test @MainActor func menuLogsBoundedFailureReasonsAndDiscardsLateReplies() async throws {
+    let log = temporaryCoolingLog()
+    defer { try? FileManager.default.removeItem(at: log.directory) }
+    var clock = ContinuousClock.now
+    let model = Monitor(demo: true, coolingLog: log, now: { clock })
+    model.logCoolingData = true
+    let link = FakeLink()
+    model.connect(link)
+    model.update()
+    model.logCoolingData = false
+    model.logCoolingData = true
+    link.reply?(Data(#"{"decision":{"baseline":39,"rpms":[2400]}}"#.utf8))
+    await waitUntil { model.state.pending == nil }
+    model.update()
+    let rejected = ControlReply(decision: nil, error: "Private detail", stopReason: .fanVerification)
+    link.reply?(try JSONEncoder().encode(rejected))
+    await waitUntil { model.stopping }
+    link.stopped?("Private handoff")
+    await waitUntil { link.invalidated }
+    let second = FakeLink()
+    model.connect(second)
+    second.lost?()
+    await waitUntil { second.invalidated }
+    let third = FakeLink()
+    model.connect(third)
+    clock += .seconds(7)
+    await model.readSample { thermalSample(70) }
+    third.stopped?(nil)
+    await waitUntil { third.invalidated }
+    let records = try await rows(in: log)
+    #expect(records.compactMap(\.reason) == ["fanVerification", "handoffUnconfirmed", "lost", "stale"])
+    #expect(!records.contains { $0.event == "decision" })
+    let text = try String(contentsOf: log.directory.appendingPathComponent("cooling.jsonl"), encoding: .utf8)
+    #expect(!text.contains("Private"))
+}
+
+@Test @MainActor func menuWriterFailureDoesNotDisarmOrDelayHandoff() async throws {
+    // A one-byte file limit rejects every record before touching the filesystem.
+    let log = temporaryCoolingLog(byteLimit: 1)
+    let link = FakeLink()
+    let model = Monitor(demo: true, coolingLog: log, demoLink: { link })
+    model.logCoolingData = true
+    model.start()
+    await model.readSample { thermalSample(50) }
+    let decision = Decision(baseline: 39, rpms: [2450])
+    link.reply?(try JSONEncoder().encode(ControlReply(decision: decision, error: nil)))
+    await waitUntil { model.state.decision == decision }
+    await log.flush()
+    #expect(model.coolingLog?.error != nil)
+    #expect(model.state.enabled && model.error == nil)
+    model.stop()
+    #expect(link.stopped != nil)
+    link.stopped?(nil)
+    await waitUntil { link.invalidated }
+    #expect(!model.uncertain)
+}
+
+@Test @MainActor func menuMonitorSwitchAndSuspend() async throws {
+    let link = FakeLink()
+    let model = Monitor(demo: true)
+    model.connect(link)
+    model.update()
+    model.settings.sensor = .gpu
+    let decision = Decision(baseline: 36, rpms: [2300, 2200])
+    let response = try JSONEncoder().encode(ControlReply(decision: decision, error: nil))
+    link.reply?(response)
+    await waitUntil { model.state.pending == nil }
+    #expect(model.state.decision == decision)
+    #expect(model.baseline == nil)
+    model.update()
+    model.suspend()
+    #expect(model.stopping)
+    link.reply?(response)
+    link.stopped?(nil)
+    await waitUntil { link.invalidated }
+    #expect(link.invalidated)
+    #expect(!model.stopping)
+    #expect(!model.uncertain)
+    #expect(model.baseline == nil)
+    #expect(!model.state.enabled)
+}
+
+@Test @MainActor func menuMonitorTimeoutAndInterruption() async {
+    let model = Monitor(demo: true)
+    let link = FakeLink()
+    model.connect(link)
+    model.update()
+    model.update()
+    #expect(link.updates == 1)
+    #expect(!model.stopping)
+    link.reply?(Data())
+    await waitUntil { model.stopping }
+    #expect(model.stopping)
+    #expect(model.error != nil)
+    model.start()
+    #expect(!model.state.enabled)
+    link.lost?()
+    await waitUntil { !model.stopping }
+    #expect(!model.stopping)
+    #expect(model.uncertain)
+    #expect(link.invalidated)
+    let second = FakeLink()
+    model.connect(second)
+    link.stopped?(nil)
+    model.update()
+    second.reply?(Data())
+    await waitUntil { model.stopping }
+    #expect(!second.invalidated)
+    second.stopped?(nil)
+    await waitUntil { second.invalidated }
+    #expect(!model.uncertain)
+}
+
+@MainActor private final class BlockedReader {
+    var pending: CheckedContinuation<Snapshot?, Never>?
+    func read() async -> Snapshot? {
+        await withCheckedContinuation { pending = $0 }
+    }
+}
+
+@Test @MainActor func menuBlockedReadExpiresAndFencesLateResult() async throws {
+    let model = Monitor(demo: true, readTimeout: .milliseconds(650))
+    model.showTemperature = true
+    let initial = model.sample
+    let link = FakeLink()
+    model.connect(link)
+    model.update()
+    let response = ControlReply(decision: Decision(baseline: 37, rpms: [2200, 2300]), error: nil)
+    let data = try JSONEncoder().encode(response)
+    link.reply?(data)
+    await waitUntil { model.baseline == 37 }
+    model.update()
+    let reader = BlockedReader()
+    let poll = Task { await model.readSample { await reader.read() } }
+    await waitUntil { reader.pending != nil }
+    await waitUntil { model.sample == nil }
+    #expect(model.statusTemperature?.text == "—")
+    #expect(model.error == "Sensor readings timed out.")
+    #expect(!model.state.enabled)
+    #expect(link.stopped != nil)
+    link.reply?(data)
+    link.stopped?(nil)
+    reader.pending?.resume(returning: initial)
+    await poll.value
+    await waitUntil { link.invalidated }
+    #expect(model.sample == nil)
+    #expect(model.statusTemperature?.text == "—")
+    #expect(model.baseline == nil)
+    #expect(link.updates == 2)
+}
+
+@Test @MainActor func menuQuitAfterTimeout() async {
+    let model = Monitor(demo: true, helperTimeout: .milliseconds(50))
+    let link = FakeLink()
+    model.connect(link)
+    var warned = false
+    let quit = await model.shouldQuit {
+        warned = true
+        return true
+    }
+    #expect(warned)
+    #expect(quit)
+    #expect(link.invalidated)
+    #expect(model.uncertain)
+}
+
+@Test @MainActor func menuQuitCancelledAfterFailure() async throws {
+    let prefs = try RelaunchPreferences()
+    defer { prefs.clear() }
+    let reader = BlockedReader()
+    let model = Monitor(demo: false, preferences: prefs.store, read: { await reader.read() })
+    let link = FakeLink()
+    model.connect(link)
+    let quit = Task { await model.shouldQuit { false } }
+    await waitUntil { link.stopped != nil }
+    link.stopped?("Handoff failed")
+    let approved = await quit.value
+    #expect(!approved)
+    #expect(!model.state.enabled)
+    #expect(model.uncertain)
+    await waitUntil { reader.pending != nil }
+    var warnedAgain = false
+    let retry = await model.shouldQuit {
+        warnedAgain = true
+        return true
+    }
+    reader.pending?.resume(returning: nil)
+    #expect(warnedAgain)
+    #expect(retry)
+}
+
+@Test @MainActor func menuMissingUpdateExpiresWithoutNewPoll() async {
+    let model = Monitor(demo: true, helperTimeout: .milliseconds(50))
+    let link = FakeLink()
+    model.connect(link)
+    model.update()
+    await waitUntil { link.stopped != nil }
+    #expect(!model.state.enabled)
+    #expect(model.error != nil)
+    link.stopped?(nil)
+    await waitUntil { link.invalidated }
+}
+
+private func thermalSample(_ gpu: Double) -> Snapshot {
+    Snapshot(temperatures: [.cpu: 63, .gpu: gpu],
+             fans: [Fan(id: 0, rpm: 2300, minimum: 1200, maximum: 5600)],
+             hottestKeys: [.gpu: "Tg05"])
+}
+
+@Test @MainActor func menuHotStartContinuesThroughPeaks() async throws {
+    let link = FakeLink()
+    let model = Monitor(demo: true, demoLink: { link })
+    let hot = Snapshot(temperatures: [.cpu: 60, .gpu: 67], fans: thermalSample(62).fans,
+                       hottestKeys: [.gpu: "Tg05"], peaks: [.cpu: 79, .gpu: 98])
+    await model.readSample { hot }
+    #expect(model.blocker == nil)
+    #expect(model.notice == nil)
+    model.start()
+    #expect(model.state.enabled)
+    #expect(link.updates == 0)
+    await model.readSample { hot }
+    await model.readSample { hot }
+    #expect(link.updates == 1)
+    #expect(model.notice == nil)
+    let max = Decision(baseline: 36, rpms: [5600])
+    link.reply?(try JSONEncoder().encode(ControlReply(decision: max, error: nil)))
+    await waitUntil { model.state.decision == max }
+    #expect(model.notice?.contains("GPU (Tg05) at 98.0") == true)
+    model.settings.setFullSpeed(100)
+    #expect(model.notice == nil)
+    model.settings.setFullSpeed(98)
+    #expect(model.notice?.contains("Maximum cooling") == true)
+    await model.readSample { hot }
+    #expect(link.updates == 2)
+    #expect(!model.stopping)
+    model.stop()
+    #expect(model.notice == nil)
+    link.stopped?(nil)
+    await waitUntil { link.invalidated }
+}
+
+@Test @MainActor func menuDoesNotAnnounceMaximumCoolingForIntermediateResponse() async throws {
+    let link = FakeLink()
+    let model = Monitor(demo: true, demoLink: { link })
+    let spike = Snapshot(temperatures: [.cpu: 69, .gpu: 55], fans: thermalSample(55).fans,
+                         hottestKeys: [.cpu: "Tp0g"], peaks: [.cpu: 90, .gpu: 62])
+    model.start()
+    await model.readSample { spike }
+    let intermediate = Decision(baseline: 36, rpms: [2960])
+    link.reply?(try JSONEncoder().encode(ControlReply(decision: intermediate, error: nil)))
+    await waitUntil { model.state.decision == intermediate }
+    #expect(model.notice == nil)
+    model.stop()
+    link.stopped?(nil)
+    await waitUntil { link.invalidated }
+}
+
+@Test @MainActor func menuHotFaultsDisarm() async {
+    for cancellation in ["sleep", "off", "lost", "failure", "missing"] {
+        let link = FakeLink()
+        let model = Monitor(demo: true)
+        model.connect(link)
+        await model.readSample { thermalSample(91) }
+        switch cancellation {
+        case "sleep": model.suspend()
+        case "off": model.stop()
+        case "missing": await model.readSample { nil }
+        case "lost": link.lost?()
+        default:
+            model.stop()
+            link.stopped?("Restore failed")
+        }
+        if !["lost", "failure"].contains(cancellation) { link.stopped?(nil) }
+        await waitUntil { link.invalidated }
+        for _ in 0..<4 { await model.readSample { thermalSample(65) } }
+        #expect(!model.state.enabled)
+        #expect(model.uncertain == ["lost", "failure"].contains(cancellation))
+    }
+}
+
+@Test @MainActor func menuHelperModeReplies() async throws {
+    for reply in [
+        ControlReply(decision: nil, error: "Manual mode", conflictingFan: 0),
+        ControlReply(decision: nil, error: "Fan mode changed or another utility controls cooling."),
+        ControlReply(decision: nil, error: "Unexpected error")
+    ] {
+        let model = Monitor(demo: true)
+        let link = FakeLink()
+        model.connect(link)
+        model.update()
+        link.reply?(try JSONEncoder().encode(reply))
+        await waitUntil { model.stopping }
+        link.stopped?(nil)
+        await waitUntil { link.invalidated }
+        await model.readSample { thermalSample(94) }
+        #expect(model.error != nil)
+        if reply.conflictingFan != nil || reply.error?.contains("mode") == true {
+            #expect(model.error?.contains("Auto") == true)
+        }
+        #expect(!model.state.enabled)
+    }
+}
+
+@Test @MainActor func menuHandoffTimeout() async {
+    let link = FakeLink()
+    let model = Monitor(demo: true, helperTimeout: .milliseconds(100))
+    model.connect(link)
+    await model.readSample { thermalSample(90) }
+    model.stop()
+    await waitUntil { link.invalidated }
+    link.stopped?(nil)
+    for _ in 0..<4 { await model.readSample { thermalSample(60) } }
+    #expect(!model.state.enabled)
+    #expect(model.uncertain)
+}
+
+@Test @MainActor func menuStaleSamplesDisarm() async throws {
+    var instant = ContinuousClock.now
+    let model = Monitor(demo: true, now: { instant })
+    let link = FakeLink()
+    model.connect(link)
+    model.update()
+    let decision = Decision(baseline: 37, rpms: [2200])
+    link.reply?(try JSONEncoder().encode(ControlReply(decision: decision, error: nil)))
+    await waitUntil { model.state.decision != nil }
+    instant += .seconds(6)
+    await model.readSample { thermalSample(95) }
+    #expect(!model.state.enabled)
+    #expect(model.error != nil)
+    link.stopped?(nil)
+    await waitUntil { link.invalidated }
+    for _ in 0..<4 { await model.readSample { thermalSample(60) } }
+    #expect(!model.state.enabled)
+}
+
+@Test @MainActor func menuFreshConnectionAndOwnershipAfterHandoff() async {
+    let first = FakeLink()
+    let next = FakeLink()
+    let model = Monitor(demo: true, demoLink: { next })
+    let initial = model.preflightToken
+    model.connect(first)
+    #expect(model.preflightToken == nil)
+    await model.readSample { thermalSample(94) }
+    #expect(model.preflightToken == nil)
+    model.stop()
+    first.stopped?(nil)
+    await waitUntil { first.invalidated }
+    #expect(model.preflightToken != nil && model.preflightToken != initial)
+    for _ in 0..<3 { await model.readSample { thermalSample(63) } }
+    #expect(!model.state.enabled)
+    model.start()
+    #expect(model.preflightToken == nil)
+    #expect(next.updates == 0)
+    await model.readSample { thermalSample(63) }
+    #expect(next.updates == 1)
+    #expect(first.updates == 1)
+    model.stop()
+    next.stopped?(nil)
+    await waitUntil { next.invalidated }
+}
+
+@Test(arguments: [Session.revokedMessage, Session.pressureMessage])
+@MainActor func menuRevokedSessionDisarmsAfterConfirmedHandoff(_ reason: String) async {
+    let link = FakeLink()
+    let model = Monitor(demo: true)
+    model.connect(link)
+    await model.readSample { thermalSample(92) }
+    model.stop()
+    link.stopped?(reason)
+    await waitUntil { link.invalidated }
+    #expect(!model.state.enabled)
+    #expect(!model.uncertain)
+    #expect(model.error == reason)
+    #expect(model.preflightToken != nil)
+    for _ in 0..<4 { await model.readSample { thermalSample(63) } }
+    #expect(!model.state.enabled)
+    await model.readSample { thermalSample(92) }
+    model.start()
+    #expect(model.state.enabled)
+    var warned = false
+    let quit = await model.shouldQuit {
+        warned = true
+        return false
+    }
+    #expect(quit)
+    #expect(!warned)
+}
+
+@Test(arguments: ["Invalid cooling settings.", "Incompatible cooling request. Update Fanato before trying again."])
+@MainActor func menuVersionedRequestCannotActivateOlderHelper(_ message: String) async throws {
+    let model = Monitor(demo: true)
+    model.settings.setTarget(75)
+    model.settings.setFullSpeed(92)
+    let link = FakeLink()
+    model.connect(link)
+    model.update()
+    let request = try #require(link.request)
+    let payload = try JSONDecoder().decode(CoolingRequest.self, from: request)
+    #expect(payload.version == CoolingRequest.currentVersion)
+    #expect(payload.settings == model.settings)
+    #expect(payload.settings.fullSpeed == 92)
+    #expect(throws: DecodingError.self) { try JSONDecoder().decode(Settings.self, from: request) }
+    let rejected = ControlReply(decision: nil, error: message)
+    link.reply?(try JSONEncoder().encode(rejected))
+    await waitUntil { model.stopping }
+    link.stopped?(nil)
+    await waitUntil { link.invalidated }
+    #expect(model.error == "Restart your Mac to load the updated cooling helper. Monitoring only.")
+    #expect(!model.state.enabled)
+    #expect(link.updates == 1)
+}
+
+@Test @MainActor func menuSlowUpdateSkipsPollThenAcceptsReply() async throws {
+    let model = Monitor(demo: true)
+    let link = FakeLink()
+    model.connect(link)
+    await model.readSample { thermalSample(60) }
+    await model.readSample { thermalSample(62) }
+    #expect(link.updates == 1)
+    #expect(!model.stopping)
+    let decision = Decision(baseline: 35, rpms: [2300])
+    link.reply?(try JSONEncoder().encode(ControlReply(decision: decision, error: nil)))
+    await waitUntil { model.state.decision != nil }
+    await model.readSample { thermalSample(63) }
+    #expect(link.updates == 2)
+    model.stop()
+    link.stopped?(nil)
+    await waitUntil { link.invalidated }
+}
+
+@Test @MainActor func menuUnsafePollDuringUpdateDisarms() async throws {
+    for reading in [Snapshot(temperatures: [.cpu: 90], fans: thermalSample(60).fans), nil] {
+        let model = Monitor(demo: true)
+        let link = FakeLink()
+        model.connect(link)
+        model.update()
+        await model.readSample { reading }
+        #expect(model.stopping)
+        #expect(!model.state.enabled)
+        #expect(link.updates == 1)
+        let late = ControlReply(decision: nil, error: "Late reply")
+        link.reply?(try JSONEncoder().encode(late))
+        link.stopped?(nil)
+        await waitUntil { link.invalidated }
+        for _ in 0..<4 { await model.readSample { thermalSample(60) } }
+        #expect(!model.state.enabled)
+        #expect(model.error?.contains("unavailable") == true)
+    }
+}
+
+@Test @MainActor func menuReadFailureIsRetainedUntilFreshStart() async {
+    struct ReadError: LocalizedError {
+        var errorDescription: String? { "Invalid sensor Tp0g." }
+    }
+    #expect(Monitor.sensorLogReason(ReadError()) == "Sensor read failed.")
+    let link = FakeLink()
+    let model = Monitor(demo: true)
+    model.connect(link)
+    await model.readSample { throw ReadError() }
+    #expect(model.error == "Invalid sensor Tp0g.")
+    #expect(model.notice == nil)
+    #expect(model.stopping)
+    link.stopped?(nil)
+    await waitUntil { link.invalidated }
+    await model.readSample { thermalSample(65) }
+    #expect(!model.state.enabled)
+    #expect(model.error == "Invalid sensor Tp0g.")
+    await model.readSample { thermalSample(96) }
+    #expect(model.notice == nil)
+    model.start()
+    #expect(model.error == nil)
+    #expect(model.state.enabled)
+}
+
+@Test @MainActor func menuGroupSummariesUseEligibleReadingsOnly() {
+    let data = Diagnostics(temperatures: [
+        TemperatureReading(key: "Tp01", group: .cpu, celsius: 55),
+        TemperatureReading(key: "Tp05", group: .cpu, celsius: 95),
+        TemperatureReading(key: "Te04", group: .cpu, celsius: 40),
+        TemperatureReading(key: "Tp0a", group: .cpu, celsius: nil),
+        TemperatureReading(key: "Tg05", group: .gpu, celsius: 0),
+        TemperatureReading(key: "Tg09", group: .gpu, celsius: 110, type: "sp78"),
+        TemperatureReading(key: "TB0T", group: nil, celsius: 99)
+    ], fans: [])
+    #expect(data.average(.cpu) == 75)
+    #expect(data.peak(.cpu)?.key == "Tp05")
+    #expect(data.groupReport(.cpu) == "CPU average 75.0 °C · Peak Tp05 95.0 °C")
+    #expect(data.average(.gpu) == nil)
+    #expect(data.peak(.gpu) == nil)
+    #expect(data.groupReport(.gpu) == "GPU average Unavailable")
+}
+
+@Test func menuDiagnosticsClassifiesSearchesAndCopiesBothRoles() throws {
+    let data = Diagnostics.demo
+    #expect(data.average(.cpu) == 62)
+    #expect(data.average(.gpu) == 49)
+    #expect(data.sections(matching: "").map(\.id) == [
+        "CPU performance", "CPU efficiency", "GPU", "Battery", "Other"
+    ])
+    func keys(_ query: String) -> [String] {
+        data.sections(matching: query).flatMap(\.rows).map(\.key)
+    }
+    #expect(keys(" cpu Performance ") == ["Tp01", "Tp00", "Tp1B"])
+    #expect(keys("bank 2") == ["Tp1B"])
+    #expect(keys("Peak only") == ["Tp00"])
+    #expect(keys("sp78") == ["TB0T"])
+    #expect(keys("unknown").isEmpty)
+    let primary = try #require(data.sections(matching: "Tp01").first?.rows.first)
+    #expect(primary.report(fullSpeed: 90).contains("Average"))
+    #expect(!primary.highPeak(66))
+    let secondary = try #require(data.sections(matching: "Tp00").first?.rows.first)
+    let report = secondary.report(fullSpeed: 63)
+    for field in ["CPU performance", "Bank 1", "Tp00", "63.2 °C", "Peak only", "Threshold reached"] {
+        #expect(report.contains(field))
+    }
+    #expect(!report.contains("Full speed"))
+    #expect(!secondary.report(fullSpeed: 64).contains("Threshold reached"))
+    let battery = try #require(data.sections(matching: "Battery").first?.rows.first)
+    #expect(!battery.highPeak(32))
+}
+
+@Test func menuDetectsInactiveBankOnlyOnCompleteScan() {
+    let rows = [
+        TemperatureReading(key: "Tp01", group: .cpu, celsius: 0),
+        TemperatureReading(key: "Tp05", group: .cpu, celsius: 4.6),
+        TemperatureReading(key: "Tp0G", group: .cpu, celsius: 5.3),
+        TemperatureReading(key: "Tp10", group: .cpu, celsius: 60),
+        TemperatureReading(key: "Tp1E", group: .cpu, celsius: 62),
+        TemperatureReading(key: "Tp1F", group: .cpu, celsius: 64)
+    ]
+    let data = Diagnostics(temperatures: rows, fans: [])
+    #expect(data.temperatures.prefix(3).allSatisfy { $0.status == "Inactive bank" && !$0.included })
+    #expect(data.average(.cpu) == 62)
+    let partial = Diagnostics(temperatures: rows, fans: [], partialScan: true)
+    #expect(!partial.temperatures.contains { $0.status == "Inactive bank" })
+}

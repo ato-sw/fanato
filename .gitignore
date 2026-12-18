@@ -1,0 +1,9 @@
+.build/
+.swiftpm/
+dist/
+DerivedData/
+.DS_Store
+.superpowers/
+*.p12
+*.p8
+*.keychain-db

@@ -1,0 +1,149 @@
+name: Build and release
+on:
+  pull_request:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Validate release tag
+        if: github.ref_type == 'tag'
+        run: |
+          [[ $GITHUB_REF_NAME =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] ||
+            { echo 'Expected tag vX.Y.Z' >&2; exit 1; }
+      - run: swift test --enable-code-coverage
+      - run: Scripts/test-plists.sh
+      - run: Scripts/test-dmg.sh
+      - name: Build and verify an ad hoc preview
+        run: |
+          tag=v1.0.0
+          if [[ $GITHUB_REF_TYPE == tag ]]; then tag=$GITHUB_REF_NAME; fi
+          Scripts/build.sh --preview "$tag"
+          Scripts/dmg.sh --preview "$tag"
+          cd dist/preview
+          shasum -a 256 -c "Fanato-$tag-preview.dmg.sha256"
+
+  release:
+    if: github.ref_type == 'tag' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted))
+    needs: check
+    runs-on: xcode-27
+    environment: release
+    concurrency: release-${{ github.ref }}
+    permissions:
+      contents: write
+    steps:
+      - name: Check release configuration
+        id: config
+        env:
+          SIGNING_IDENTITY: ${{ vars.SIGNING_IDENTITY }}
+        run: |
+          if [[ -z $SIGNING_IDENTITY ]]; then
+            message="Release skipped. Set SIGNING_IDENTITY and signing secrets in the release environment, then run gh workflow run build.yml --ref $GITHUB_REF_NAME."
+            echo "$message" >> "$GITHUB_STEP_SUMMARY"
+            if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
+              echo "::error::$message"
+              exit 1
+            fi
+            echo "::notice::$message"
+            exit 0
+          fi
+          echo 'enabled=true' >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v6
+        if: steps.config.outputs.enabled == 'true'
+        with:
+          persist-credentials: false
+      - name: Compile release binaries
+        if: steps.config.outputs.enabled == 'true'
+        id: compile
+        run: |
+          bin=$(Scripts/compile.sh)
+          echo "bin=$bin" >> "$GITHUB_OUTPUT"
+      - name: Sign, notarize and staple the app and disk image
+        if: steps.config.outputs.enabled == 'true'
+        timeout-minutes: 120
+        env:
+          FANATO_BIN_DIR: ${{ steps.compile.outputs.bin }}
+          SIGNING_IDENTITY: ${{ vars.SIGNING_IDENTITY }}
+          P12_BASE64: ${{ secrets.P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+          ASC_KEY_BASE64: ${{ secrets.ASC_KEY_BASE64 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          : "${P12_BASE64:?Missing P12_BASE64}" "${P12_PASSWORD:?Missing P12_PASSWORD}"
+          : "${ASC_KEY_BASE64:?Missing ASC_KEY_BASE64}" "${ASC_KEY_ID:?Missing ASC_KEY_ID}" "${ASC_ISSUER_ID:?Missing ASC_ISSUER_ID}"
+          work=$(mktemp -d "$RUNNER_TEMP/fanato.XXXXXXXX")
+          export SIGNING_KEYCHAIN="$work/fanato.keychain-db"
+          trap 'security delete-keychain "$SIGNING_KEYCHAIN" || true; rm -rf "$work"' EXIT
+          password=$(openssl rand -hex 32)
+          security create-keychain -p "$password" "$SIGNING_KEYCHAIN"
+          security set-keychain-settings -lut 7200 "$SIGNING_KEYCHAIN"
+          security unlock-keychain -p "$password" "$SIGNING_KEYCHAIN"
+          (umask 077; printf '%s' "$P12_BASE64" | base64 -D > "$work/signing.p12")
+          security import "$work/signing.p12" -f pkcs12 \
+            -k "$SIGNING_KEYCHAIN" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$SIGNING_KEYCHAIN"
+          rm "$work/signing.p12"
+          unset P12_BASE64 P12_PASSWORD password
+          (umask 077; printf '%s' "$ASC_KEY_BASE64" | base64 -D > "$work/AuthKey.p8")
+          auth=(--key "$work/AuthKey.p8" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID")
+          unset ASC_KEY_BASE64 ASC_KEY_ID ASC_ISSUER_ID
+          notarize() {
+            xcrun notarytool submit "$1" --wait "${auth[@]}" --output-format json | tee "$work/result.json"
+            jq -e '.status == "Accepted"' "$work/result.json"
+            xcrun stapler staple "$2"
+            xcrun stapler validate "$2"
+          }
+
+          Scripts/build.sh "$GITHUB_REF_NAME"
+          ditto -c -k --keepParent dist/Fanato.app "$work/submit.zip"
+          notarize "$work/submit.zip" dist/Fanato.app
+          codesign --verify --deep --strict dist/Fanato.app
+          spctl --assess --type execute --verbose dist/Fanato.app
+
+          Scripts/dmg.sh "$GITHUB_REF_NAME"
+          dmg="dist/Fanato-$GITHUB_REF_NAME.dmg"
+          notarize "$dmg" "$dmg"
+          hdiutil verify -nocache "$dmg"
+          codesign --verify --strict "$dmg"
+          spctl --assess --type open --context context:primary-signature --verbose "$dmg"
+      - name: Attach verified disk image and checksum to a draft
+        if: steps.config.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd dist
+          tag=$GITHUB_REF_NAME
+          dmg="Fanato-$tag.dmg"
+          shasum -a 256 "$dmg" > "$dmg.sha256"
+          shasum -a 256 -c "$dmg.sha256"
+
+          [[ $(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$tag" --jq .sha) == "$(git rev-parse HEAD)" ]] ||
+            { echo 'Release tag missing or moved' >&2; exit 1; }
+          # The list endpoint includes drafts for callers with write access.
+          action=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -ers --arg tag "$tag" --arg dmg "$dmg" '
+              [.[][] | select(.tag_name == $tag)] |
+              if length == 0 then "create"
+              elif length != 1 or (.[0].draft != true) then error("Expected a single draft for this tag")
+              elif any(.[0].assets[]; .name == $dmg or .name == ($dmg + ".sha256"))
+                then error("Review existing draft assets before replacing the disk image and checksum")
+              else "upload" end')
+          if [[ $action == create ]]; then
+            gh release create "$tag" "$dmg" "$dmg.sha256" --draft --verify-tag \
+              --title "Fanato ${tag#v}" --generate-notes
+          else
+            gh release upload "$tag" "$dmg" "$dmg.sha256"
+          fi

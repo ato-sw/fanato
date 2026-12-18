@@ -1,0 +1,155 @@
+import FanatoCore
+import ServiceManagement
+import SwiftUI
+
+private let coral = Color(red: 242/255, green: 107/255, blue: 79/255)
+
+struct Panel: View {
+    @Bindable var model: Monitor
+
+    var body: some View {
+        VStack(spacing: 13) {
+            HStack(spacing: 7) {
+                Image(nsImage: NSImage(size: .init(width: 23, height: 23), flipped: true) { bounds in
+                    Aperture.draw(in: bounds, color: NSColor(coral))
+                    return true
+                }).accessibilityHidden(true)
+                Text("Fanato").font(.system(size: 17, weight: .bold, design: .rounded))
+                if model.demo {
+                    Text("DEMO").font(.caption.bold()).padding(.horizontal, 6).padding(.vertical, 3)
+                        .background(.primary.opacity(0.08), in: Capsule())
+                }
+                Spacer()
+                Button("Diagnostics", systemImage: "waveform.path.ecg") {
+                    model.showingDiagnostics = true
+                }.buttonStyle(.borderless).font(.callout)
+                Button("Quit Fanato", systemImage: "power") { NSApp.terminate(nil) }
+                    .labelStyle(.iconOnly).buttonStyle(.plain).foregroundStyle(.secondary)
+                    .keyboardShortcut("q").help("Quit Fanato")
+            }
+            Picker("Sensor", selection: $model.settings.sensor) {
+                ForEach(Sensor.allCases, id: \.self) { sensor in
+                    Text(sensor.rawValue.uppercased() + " avg" + (model.sample?.temperatures[sensor].map { String(format: "  %.0f°", $0) } ?? "")).tag(sensor)
+                }
+            }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: .infinity)
+
+            Dial(temperature: model.sample?.temperatures[model.settings.sensor],
+                 baseline: model.baseline, target: model.settings.target, fullSpeed: model.settings.fullSpeed)
+
+            if let fans = model.sample?.fans, !fans.isEmpty {
+                HStack(spacing: 12) {
+                    ForEach(fans, id: \.id) { fan in
+                        if fan.id != fans.first?.id { Divider().frame(height: 18) }
+                        HStack(spacing: 5) {
+                            Image(systemName: "fanblades").foregroundStyle(.secondary)
+                            Text(String(format: "%.0f", fan.rpm)).monospacedDigit().fontWeight(.medium)
+                            Text("RPM").font(.caption).foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("Fan \(fan.id + 1), \(fan.rpm, specifier: "%.0f") RPM")
+                        .help("Fan \(fan.id + 1)")
+                    }
+                }
+            }
+            Divider()
+            TemperatureSlider(settings: $model.settings).tint(coral)
+            VStack(alignment: .leading, spacing: 8) {
+                Toggle(isOn: Binding(get: { model.state.enabled || model.resumePending }, set: { $0 ? model.start() : model.stop() })) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Adaptive cooling").fontWeight(.semibold)
+                        Text(owner).font(.callout).foregroundStyle(.secondary)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }.toggleStyle(.switch).tint(coral)
+                    .help("Quitting returns fan control to macOS. Leave this on to resume cooling next launch, or turn it off before quitting.")
+                    .disabled(!model.state.enabled && !model.resumePending && ((!model.demo && (!model.signed || model.status != .enabled)) ||
+                              model.sample == nil || model.blocker != nil || model.stopping))
+                if let error = model.error {
+                    Text(error).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                }
+                if let message = model.notice {
+                    Text(message).font(.callout).fixedSize(horizontal: false, vertical: true)
+                }
+                if !model.demo && model.blocker == nil {
+                    if !model.signed {
+                        Text("Monitoring only. Cooling requires an Ato-signed build.")
+                            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    } else if model.status != .enabled {
+                        Button(model.status == .requiresApproval ? "Approve helper in System Settings…" : "Install cooling helper…") {
+                            model.register()
+                        }
+                    }
+                }
+            }
+            Divider()
+            Toggle("Show temperature in menu bar", isOn: $model.showTemperature)
+                .toggleStyle(.checkbox).font(.callout).tint(coral)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .help("Show the selected CPU or GPU average next to Fanato’s icon")
+        }
+        .padding(20).frame(width: 318)
+    }
+
+    private var owner: String {
+        if model.stopping { return "Returning control to macOS…" }
+        if model.resumePending { return "Checking sensors…" }
+        if model.state.enabled { return model.state.decision == nil ? "Starting…" : "Fanato controls the fans" }
+        if model.uncertain { return "Fan control unconfirmed" }
+        return "Monitoring only"
+    }
+}
+
+private struct Dial: View {
+    let temperature: Double?
+    let baseline: Double?
+    let target: Double
+    let fullSpeed: Double
+
+    private func fraction(_ degrees: Double) -> Double {
+        min(1, max(0, (degrees - 20) / 80))
+    }
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            ZStack {
+                track(1).foregroundStyle(.primary.opacity(0.09))
+                track(fraction(temperature ?? 0)).foregroundStyle(
+                    AngularGradient(colors: [.orange.opacity(0.65), coral, .red], center: .center,
+                                    startAngle: .degrees(0), endAngle: .degrees(270)))
+                ForEach(0...32, id: \.self) { index in
+                    Capsule().fill(.secondary.opacity(0.45))
+                        .frame(width: 1, height: index % 4 == 0 ? 6 : 3)
+                        .offset(y: -74).rotationEffect(.degrees(-135 + 270 * Double(index) / 32))
+                }
+                marker(target, color: .primary)
+                marker(fullSpeed, color: .red)
+            }.frame(width: 174, height: 174)
+            VStack(spacing: 3) {
+                Text(temperature.map { String(format: "%.0f°", $0) } ?? "–")
+                    .font(.system(size: 48, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                Text("Baseline " + (baseline.map { String(format: "%.0f°", $0) } ?? "–"))
+                    .foregroundStyle(.secondary).font(.callout)
+                    .help("Learned while adaptive cooling is on")
+            }.padding(.top, 49)
+        }
+        .frame(height: 155, alignment: .top)
+        .padding(.top, 8)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Average temperature")
+        .accessibilityValue((temperature.map { String(format: "%.0f degrees Celsius", $0) } ?? "Unavailable")
+                            + (baseline.map { String(format: ", baseline %.0f degrees Celsius", $0) } ?? ""))
+    }
+
+    private func marker(_ degrees: Double, color: Color) -> some View {
+        Capsule().fill(color).frame(width: 3, height: 17)
+            .background(Capsule().stroke(.background, lineWidth: 2))
+            .offset(y: -87).rotationEffect(.degrees(-135 + 270 * fraction(degrees)))
+    }
+
+    private func track(_ progress: Double) -> some View {
+        Circle().trim(from: 0, to: progress * 0.75)
+            .stroke(style: StrokeStyle(lineWidth: 9, lineCap: .round))
+            .rotationEffect(.degrees(135))
+    }
+}

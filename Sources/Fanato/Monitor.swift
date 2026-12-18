@@ -1,0 +1,554 @@
+import FanatoCore
+import OSLog
+import ServiceManagement
+import Security
+import SwiftUI
+
+private actor Reader {
+    private var hardware: SMCHardware?
+
+    func sample() throws -> Snapshot? {
+        do {
+            if hardware == nil { hardware = try SMCHardware() }
+            return try hardware?.snapshot()
+        } catch {
+            hardware = nil
+            throw error
+        }
+    }
+}
+
+@MainActor protocol HelperLink {
+    var proxy: FanatoXPC? { get }
+    func activate(onLoss: @escaping @Sendable () -> Void)
+    func invalidate()
+}
+
+extension NSXPCConnection: HelperLink {
+    var proxy: FanatoXPC? { remoteObjectProxy as? FanatoXPC }
+
+    func activate(onLoss: @escaping @Sendable () -> Void) {
+        interruptionHandler = onLoss
+        invalidationHandler = onLoss
+        resume()
+    }
+}
+
+@MainActor @Observable final class Monitor {
+    private static let log = Logger(subsystem: FanatoID.app, category: "cooling")
+    let demo: Bool
+    let signed: Bool
+    private let preferences: UserDefaults?
+    let coolingLog: CoolingLog?
+    @ObservationIgnored private var logEpoch = UUID()
+    @ObservationIgnored private var lastMonitorLog: (time: ContinuousClock.Instant, reason: CoolingLogEntry.Reason?)?
+    var logCoolingData: Bool {
+        didSet {
+            guard oldValue != logCoolingData else { return }
+            preferences?.set(logCoolingData, forKey: "logCoolingData")
+            logEpoch = UUID()
+            lastMonitorLog = nil
+            coolingLog?.record(.init(logCoolingData ? .enabled : .disabled, session: session, settings: settings))
+        }
+    }
+    var helperDetailUnavailable: Bool {
+        state.decision.map { $0.trace == nil } ?? false
+    }
+    var showTemperature: Bool {
+        didSet { preferences?.set(showTemperature, forKey: "showTemperature") }
+    }
+    var statusTemperature: StatusTemperature? {
+        guard showTemperature else { return nil }
+        let sensor = settings.sensor
+        return StatusTemperature(sensor: sensor, average: sample?.temperatures[sensor])
+    }
+    var settings: FanatoCore.Settings {
+        didSet {
+            if demo && connection == nil && state.enabled { update() }
+            preferences?.set(try? JSONEncoder().encode(settings), forKey: "settings")
+        }
+    }
+    var baseline: Double? {
+        state.baseline(for: settings.sensor)
+    }
+
+    private(set) var sample: Snapshot?
+    private(set) var state = MenuState()
+    private(set) var blocker: String?
+    var notice: String? {
+        if let blocker { return error?.contains(blocker) == true ? nil : blocker }
+        // A new peak can arrive while the previous fan target is still active.
+        // Report maximum cooling only once the helper has confirmed it.
+        guard let sample, let decision = state.decision,
+              decision.rpms == sample.fans.map(\.maximum) else { return nil }
+        return sample.peakCoolingReason(fullSpeed: settings.fullSpeed)
+    }
+    let diagnosticsReader = DiagnosticsReader()
+    // Only offer manual-mode advice for scans wholly outside a Fanato session.
+    private(set) var preflightToken: UUID? = UUID()
+    var showingDiagnostics = false
+    static let manualAdvice = "Check fan modes in Diagnostics. Return any manual fans to Auto and quit other fan utilities before retrying."
+    private(set) var status: SMAppService.Status = .notRegistered
+    private(set) var error: String?
+    private(set) var stopping = false
+    private(set) var uncertain = false
+    private var service: SMAppService { .daemon(plistName: FanatoID.helper + ".plist") }
+    private let read: @MainActor () async throws -> Snapshot?
+    private let demoLink: (@MainActor () -> HelperLink)?
+    private let helperTimeout: Duration
+    private let readTimeout: Duration
+    private let now: @MainActor () -> ContinuousClock.Instant
+    private var heartbeat: ContinuousClock.Instant?
+    private var freshness: Task<Void, Never>?
+    private var replyTimeout: Task<Void, Never>?
+    private var generation: UUID?
+    private var quitting = false
+    private static let resumeKey = "resumeAdaptiveCooling"
+    private static let resumeOwnerKey = "resumeAdaptiveCoolingOwner"
+    private var resumeOwner: String?
+    private enum Relaunch: Equatable {
+        case none
+        case pending                    // Consumed a prior clean exit, waiting for preflight.
+        case restoring                  // Connected after preflight, awaiting the first decision.
+        case handingOff(MenuState.Request?) // A queued update must also succeed.
+        case cleanExit                  // Only applicationWillTerminate can persist this.
+    }
+    private var relaunch = Relaunch.none
+    var resumePending: Bool { relaunch == .pending }
+    private var poll: Task<Void, Never>?
+    private var connection: HelperLink?
+    private var session: UUID?
+
+    init(demo: Bool, helperTimeout: Duration = .seconds(5), readTimeout: Duration = .seconds(2),
+         preferences: UserDefaults? = nil, coolingLog: CoolingLog? = nil,
+         demoLink: (@MainActor () -> HelperLink)? = nil,
+         now: @escaping @MainActor () -> ContinuousClock.Instant = { .now },
+         read: (@MainActor () async throws -> Snapshot?)? = nil) {
+        let reader = Reader()
+        self.read = read ?? { try await reader.sample() }
+        self.demoLink = demoLink
+        self.helperTimeout = helperTimeout
+        self.readTimeout = readTimeout
+        self.now = now
+        self.demo = demo
+        signed = !demo && Self.validSignature()
+        let store = preferences ?? (demo ? nil : UserDefaults.standard)
+        self.preferences = store
+        let writer = coolingLog ?? (demo ? nil : CoolingLog())
+        self.coolingLog = writer
+        logCoolingData = writer != nil && store?.bool(forKey: "logCoolingData") == true
+        let saved = store?.data(forKey: "settings")
+        settings = MenuState.preferences(saved)
+        showTemperature = store?.bool(forKey: "showTemperature") ?? false
+        if demo {
+            sample = Snapshot(temperatures: [.cpu: 62, .gpu: 49], fans: [
+                Fan(id: 0, rpm: 2410, minimum: 1200, maximum: 5800),
+                Fan(id: 1, rpm: 2280, minimum: 1200, maximum: 5800)
+            ], hottestKeys: [.cpu: "Tp01", .gpu: "Tg0X"], peaks: [.cpu: 65.3, .gpu: 53.5])
+        }
+        // Demo and audit copies never consume a real launch preference.
+        // Tests can exercise the lifecycle with an isolated store and fake link.
+        if let store, !demo || demoLink != nil, let marker = store.object(forKey: Self.resumeKey) {
+            store.removeObject(forKey: Self.resumeKey)
+            // An automatic start must use the exact saved settings. The
+            // normal preferences loader can otherwise fall back to defaults.
+            if let flag = marker as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID(), flag.boolValue,
+               !store.bool(forKey: Self.resumeKey), let saved,
+               let known = try? JSONDecoder().decode(FanatoCore.Settings.self, from: saved),
+               known.isValid, known == settings, canRelaunch {
+                claimRelaunch()
+                relaunch = .pending
+            }
+        }
+    }
+
+    private var canRelaunch: Bool {
+        demo ? (demoLink != nil && preferences != nil) : (signed && service.status == .enabled)
+    }
+
+    // A second copy may take over while this one drains logs after handoff.
+    // Only the most recent session can save settings and arm the next launch.
+    private var ownsRelaunch: Bool {
+        guard let resumeOwner else { return false }
+        return preferences?.string(forKey: Self.resumeOwnerKey) == resumeOwner
+    }
+
+    private func claimRelaunch() {
+        guard !demo || demoLink != nil, let preferences else { return }
+        let owner = UUID().uuidString
+        resumeOwner = owner
+        preferences.set(owner, forKey: Self.resumeOwnerKey)
+        preferences.removeObject(forKey: Self.resumeKey)
+    }
+
+    private func clearSavedRelaunch() {
+        guard !demo || demoLink != nil, resumeOwner == nil || ownsRelaunch else { return }
+        preferences?.removeObject(forKey: Self.resumeKey)
+        preferences?.removeObject(forKey: Self.resumeOwnerKey)
+        resumeOwner = nil
+    }
+
+    private func record(_ event: CoolingLogEntry.Event, reason: CoolingLogEntry.Reason? = nil) {
+        guard logCoolingData else { return }
+        coolingLog?.record(.init(event, session: session, settings: settings, sample: sample, reason: reason))
+    }
+
+    // Keep context before and after control. Capture faults and recoveries
+    // immediately, without duplicating repeated readings or decision records.
+    private func recordMonitoring(reason: CoolingLogEntry.Reason?) {
+        guard logCoolingData, session == nil, !state.enabled else { return }
+        let time = now()
+        if let lastMonitorLog, lastMonitorLog.reason == reason,
+           time - lastMonitorLog.time < .seconds(10) { return }
+        lastMonitorLog = (time, reason)
+        record(reason == nil ? .monitor : .failure, reason: reason)
+    }
+
+    private static func requirement(_ id: String) -> String {
+        "anchor apple generic and identifier \"\(id)\" and certificate leaf[subject.OU] = \"\(FanatoID.team)\""
+    }
+
+    private static func validSignature() -> Bool {
+        var code: SecCode?
+        var requirement: SecRequirement?
+        let rule = Self.requirement(FanatoID.app) as CFString
+        guard SecCodeCopySelf([], &code) == errSecSuccess, let code,
+              SecRequirementCreateWithString(rule, [], &requirement) == errSecSuccess,
+              let requirement else { return false }
+        return SecCodeCheckValidity(code, [], requirement) == errSecSuccess
+    }
+
+    func resume() {
+        guard !demo, !quitting, poll == nil else { return }
+        poll = Task {
+            while !Task.isCancelled {
+                let pending = state.pending
+                await readSample(read)
+                // If an acknowledgement outlasts a poll, leave room for the
+                // next hardware transaction before the six-second watchdog.
+                let skipped = pending != nil && state.pending == pending
+                try? await Task.sleep(for: skipped ? .milliseconds(500) : .seconds(2))
+            }
+        }
+    }
+
+    // The SMC call can block even if its task is cancelled. Never race another
+    // read against it. Expire the display and session independently instead.
+    func readSample(_ load: @MainActor () async throws -> Snapshot?) async {
+        let token = UUID()
+        let readingSession = session
+        generation = token
+        let deadline = ContinuousClock.now + readTimeout
+        freshness = Task {
+            do { try await Task.sleep(until: deadline, clock: .continuous) }
+            catch { return }
+            expire(token)
+        }
+        let reading: Snapshot?
+        var readFailure: (message: String, logReason: String)?
+        do {
+            reading = try await load()
+        } catch {
+            reading = nil
+            readFailure = (error.localizedDescription, Self.sensorLogReason(error))
+        }
+        guard generation == token else { return }
+        freshness?.cancel()
+        freshness = nil
+        guard ContinuousClock.now < deadline else {
+            expire(token)
+            return
+        }
+        generation = nil
+        sample = reading
+        let thermal = ProcessInfo.processInfo.thermalState
+        let hot = !demo && (thermal == .serious || thermal == .critical)
+        blocker = readFailure?.message ?? MenuState.blocker(reading, hot: hot)
+        if signed { status = service.status }
+        if resumePending {
+            // One attempt only. start() enforces the usual authorization and
+            // sensor checks. A subsequent fresh poll initiates actual control.
+            relaunch = .restoring
+            if settings.isValid && ownsRelaunch { start() }
+            if state.enabled { return }
+            relaunch = .none
+        }
+        let fault: CoolingLogEntry.Reason? = blocker == nil ? nil : (hot && reading != nil ? .thermalPressure : .sensor)
+        guard state.enabled else {
+            recordMonitoring(reason: fault)
+            return
+        }
+        guard blocker == nil, demo || status == .enabled, reading != nil else {
+            stop(blocker ?? "The cooling helper is no longer enabled.", reason: fault ?? .helperUnavailable,
+                 logReason: readFailure?.logReason)
+            return
+        }
+        guard !stopping, session == readingSession else { return }
+        // A delayed poll may arrive after the helper's six-second watchdog.
+        // Even a successful stop then says nothing about the previous session.
+        if let heartbeat, now() - heartbeat >= .seconds(6) {
+            stop("Cooling monitoring timed out. Turn adaptive cooling on again.", reason: .stale)
+            return
+        }
+        update()
+    }
+
+    // Only the hardware reader's typed sensor faults are safe for public logs.
+    static func sensorLogReason(_ error: any Error) -> String {
+        SMCHardware.sensorLogReason(error) ?? "Sensor read failed."
+    }
+
+    private func expire(_ token: UUID) {
+        guard generation == token else { return }
+        generation = nil
+        sample = nil
+        blocker = "Sensor readings timed out."
+        recordMonitoring(reason: .readTimeout)
+        stop(blocker, reason: .readTimeout)
+    }
+
+    // Called synchronously from the termination delegate so a queued sensor
+    // read cannot start cooling while the app is already closing.
+    func beginQuit() {
+        guard !quitting else { return }
+        quitting = true
+        if resumePending {
+            // A clean re-quit before preflight never acquired the fans.
+            relaunch = .cleanExit
+        } else if state.enabled, !uncertain, session != nil, let heartbeat, now() - heartbeat < .seconds(6),
+                  state.decision != nil || relaunch == .restoring {
+            relaunch = .handingOff(state.pending)
+        } else {
+            relaunch = .none
+        }
+        cancelPolling()
+        stop(reason: .quit)
+    }
+
+    func shouldQuit(confirm: () -> Bool) async -> Bool {
+        beginQuit()
+        while stopping { try? await Task.sleep(for: .milliseconds(25)) }
+        if !uncertain || confirm() { return true }
+        relaunch = .none
+        quitting = false
+        resume()
+        return false
+    }
+
+    func willTerminate() {
+        guard quitting, relaunch == .cleanExit, session == nil, !stopping, !uncertain,
+              !state.enabled, settings.isValid, canRelaunch, ownsRelaunch, let preferences,
+              let data = try? JSONEncoder().encode(settings) else { return }
+        relaunch = .none
+        // The initial defaults may never have been edited.
+        preferences.set(data, forKey: "settings")
+        preferences.set(true, forKey: Self.resumeKey)
+    }
+
+    func suspend() {
+        cancelPolling()
+        stop("Cooling stopped for sleep. Turn adaptive cooling on again to restart.", reason: .sleep)
+    }
+
+    private func cancelPolling() {
+        generation = nil
+        freshness?.cancel()
+        freshness = nil
+        poll?.cancel()
+        poll = nil
+        if !demo { sample = nil }
+    }
+
+    func register() {
+        guard signed, !demo else { return }
+        error = nil
+        if service.status == .requiresApproval {
+            SMAppService.openSystemSettingsLoginItems()
+        } else {
+            do { try service.register() }
+            catch { self.error = error.localizedDescription }
+        }
+        status = service.status
+    }
+
+    func start() {
+        guard !quitting, !stopping, !state.enabled else { return }
+        if resumePending { relaunch = .none }
+        guard demo || (signed && service.status == .enabled), sample != nil, blocker == nil else {
+            clearSavedRelaunch()
+            return
+        }
+        error = nil
+        if demo {
+            if let demoLink {
+                connect(demoLink())
+                return
+            }
+            state.start()
+            update()
+            return
+        }
+        let link = NSXPCConnection(machServiceName: FanatoID.helper, options: .privileged)
+        link.remoteObjectInterface = NSXPCInterface(with: FanatoXPC.self)
+        link.setCodeSigningRequirement(Self.requirement(FanatoID.helper))
+        connect(link)
+    }
+
+    func connect(_ link: HelperLink) {
+        claimRelaunch()
+        let id = UUID()
+        session = id
+        preflightToken = nil
+        let lost: @Sendable () -> Void = { [weak self] in
+            Task { @MainActor in self?.finish(id, failure: "Lost contact with the helper.", reason: .lost) }
+        }
+        link.activate(onLoss: lost)
+        connection = link
+        heartbeat = now()
+        state.start()
+        lastMonitorLog = nil
+        record(.start, reason: relaunch == .restoring ? .relaunch : nil)
+        // The next fresh sample initiates control.
+    }
+
+    func update() {
+        guard let token = state.beginUpdate(for: settings.sensor) else { return }
+        if demo && connection == nil {
+            state.complete(token, decision: Decision(baseline: settings.sensor == .cpu ? 38 : 34, rpms: [2410, 2280]))
+            return
+        }
+        guard let data = try? JSONEncoder().encode(CoolingRequest(settings: settings)),
+              let proxy = connection?.proxy else {
+            stop("Cannot reach the helper.", reason: .helperUnavailable)
+            return
+        }
+        let deadline = ContinuousClock.now + helperTimeout
+        replyTimeout = Task {
+            do { try await Task.sleep(until: deadline, clock: .continuous) }
+            catch { return }
+            if state.pending == token { stop("The cooling helper timed out.", reason: .helperTimeout) }
+        }
+        let sent = now()
+        heartbeat = sent
+        // The picker, thresholds and app sample can all change during XPC.
+        let requestEpoch = logCoolingData ? logEpoch : nil
+        let requestSettings = settings
+        let requestSample = sample
+        let thermal = ProcessInfo.processInfo.thermalState
+        proxy.update(data) { @Sendable [weak self] data in
+            Task { @MainActor in
+                guard let self else { return }
+                if self.relaunch == .handingOff(token) {
+                    // Stop is queued behind this update. Its reply alone does
+                    // not tell us whether the last update was accepted.
+                    let reply = try? JSONDecoder().decode(ControlReply.self, from: data)
+                    let accepted = ContinuousClock.now < deadline && reply?.decision != nil &&
+                        reply?.error == nil && reply?.conflictingFan == nil && reply?.stopReason == nil
+                    self.relaunch = accepted ? .handingOff(nil) : .none
+                    return
+                }
+                guard self.state.pending == token else { return }
+                self.replyTimeout?.cancel()
+                guard ContinuousClock.now < deadline else {
+                    self.stop("The cooling helper timed out.", reason: .helperTimeout)
+                    return
+                }
+                let reply = try? JSONDecoder().decode(ControlReply.self, from: data)
+                let reason = reply?.stopReason.flatMap(CoolingLogEntry.Reason.init(rawValue:))
+                if reply?.error == "Invalid cooling settings." ||
+                    reply?.error == "Incompatible cooling request. Update Fanato before trying again." {
+                    self.stop("Restart your Mac to load the updated cooling helper. Monitoring only.", reason: reason ?? .incompatible)
+                    return
+                }
+                if let fan = reply?.conflictingFan, (0...1).contains(fan) {
+                    self.stop("Fan \(fan + 1) was already in manual mode. " + Self.manualAdvice, reason: reason ?? .conflict)
+                    return
+                }
+                if reply?.error == "Fan mode changed or another utility controls cooling." {
+                    self.stop("Fan mode changed. " + Self.manualAdvice, reason: reason ?? .conflict)
+                    return
+                }
+                guard let result = reply?.decision, reply?.error == nil, reply?.conflictingFan == nil else {
+                    self.stop(reply?.error ?? "Invalid helper response.",
+                              reason: reason ?? (reply?.error == nil ? .invalidReply : .helperRejected),
+                              logReason: "Helper rejected the update or returned an invalid response.")
+                    return
+                }
+                self.uncertain = false
+                self.state.complete(token, decision: result)
+                if self.relaunch == .restoring { self.relaunch = .none }
+                if requestEpoch == self.logEpoch {
+                    let latency = (self.now() - sent) / .milliseconds(1)
+                    self.coolingLog?.record(.init(.decision, session: self.session, settings: requestSettings,
+                                                  sample: requestSample, decision: result, thermal: thermal, latencyMS: latency))
+                }
+            }
+        }
+    }
+
+    // Keep the full error in the panel. Do not publish free-form SMC or
+    // helper errors to the system log.
+    func stop(_ message: String? = nil, reason: CoolingLogEntry.Reason = .user, logReason: String? = nil) {
+        if reason != .quit {
+            if state.enabled || reason == .user || resumePending { clearSavedRelaunch() }
+            relaunch = .none
+        }
+        guard state.enabled else { return }
+        state.stop()
+        heartbeat = nil
+        record(.stop, reason: reason)
+        if let message {
+            error = message
+            if !demo { Self.log.notice("Cooling stopped. \(logReason ?? message, privacy: .public)") }
+        }
+        if !stopping { handoff() }
+    }
+
+    private func handoff() {
+        replyTimeout?.cancel()
+        guard let id = session else { return }
+        stopping = true
+        // Queue the stop behind any outstanding update. Never reuse this link.
+        let deadline = ContinuousClock.now + helperTimeout
+        let timeoutMessage = "The helper did not confirm the handoff."
+        connection?.proxy?.stop { @Sendable [weak self] failure in
+            Task { @MainActor in
+                if ContinuousClock.now < deadline {
+                    self?.finish(id, failure: failure)
+                } else {
+                    self?.finish(id, failure: timeoutMessage, reason: .handoffTimeout)
+                }
+            }
+        }
+        Task {
+            try? await Task.sleep(until: deadline, clock: .continuous)
+            finish(id, failure: timeoutMessage, reason: .handoffTimeout)
+        }
+    }
+
+    private func finish(_ id: UUID, failure: String?, reason: CoolingLogEntry.Reason? = nil) {
+        guard session == id else { return }
+        relaunch = stopping && relaunch == .handingOff(nil) && failure == nil ? .cleanExit : .none
+        if relaunch == .none && ownsRelaunch { clearSavedRelaunch() }
+        let outcome: CoolingLogEntry.Reason? = switch failure {
+        case nil: nil
+        case Session.revokedMessage: .revoked
+        case Session.pressureMessage: .thermalPressure
+        default: reason ?? .handoffUnconfirmed
+        }
+        record(stopping ? .handoff : .failure, reason: outcome)
+        session = nil
+        connection?.invalidate()
+        connection = nil
+        replyTimeout?.cancel()
+        state.stop()
+        heartbeat = nil
+        stopping = false
+        uncertain = failure != nil && failure != Session.revokedMessage && failure != Session.pressureMessage
+        preflightToken = uncertain ? nil : UUID()
+        if let failure, failure != error {
+            error = [failure, error].compactMap { $0 }.joined(separator: " ")
+            if !demo { Self.log.notice("Cooling session ended. Handoff uncertain = \(self.uncertain, privacy: .public)") }
+        }
+    }
+}
