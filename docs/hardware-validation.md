@@ -15,7 +15,9 @@ For a first report, send the two readings and a brief description of the workloa
 
 ## Check fan control
 
-Only continue with an Ato-signed build on a supervised test Mac. Close other fan controllers and begin with every fan in Auto. If a mode is unknown or manual, leave control off. Never force a mode change to pass a test.
+Only continue with an Ato-signed build on a supervised test Mac. Return any other controllers to Auto and close them. If a fan is in manual or unknown mode, leave control off. Never force a mode change to pass a test.
+
+If the fans report Idle, check that RPM and target are both zero. When you enable cooling, Fanato should say it is waiting. Try switching it off again before the fans spin up and check that it stays off. If you leave it enabled, check whether the fans enter Auto during normal use. The first spin-up can happen above your target. Record a wait that never ends as a compatibility issue. Do not count waiting as successful fan control.
 
 1. Install and approve the helper. Keep the default 70 °C target and 90 °C full-speed setting. Turn on **Adaptive cooling** and confirm each fan takes a target within its limits.
 2. Observe a normal workload and cooldown. Allow time for the measured speed to follow the target. Repeat with GPU selected. Stop for unexpected noise, stalled fans, lost telemetry or thermal warnings.
@@ -29,7 +31,7 @@ Start each case at cool idle with every fan in Auto. Enable cooling and confirm 
 FANATO_READ_ONLY_PROBE=1 swift test --filter liveReadOnlyDiagnostics
 ```
 
-Run the check before and after each interruption, then again several seconds later. Repeat the post-test checks after a failed start. Record mode 0 as Auto and mode 1 as manual. Missing or unexpected modes are inconclusive. The test confirms it could read the sensor inventory. A passing test alone does not verify fan modes.
+Run the check before and after each interruption, then again several seconds later. Repeat the post-test checks after a failed start. Record mode 0 as Auto and mode 1 as manual. A reading of 3, even when labeled Idle, does not confirm a handoff. Missing or unexpected modes are also inconclusive. The test confirms it could read the sensor inventory. A passing test alone does not verify fan modes.
 
 | Test | Expected behavior |
 | --- | --- |
@@ -44,7 +46,8 @@ Run the check before and after each interruption, then again several seconds lat
 
 | Hardware | Evidence so far |
 | --- | --- |
-| M2 Max MacBook Pro, Mac14,6, macOS 27.3 | Monitoring and live control exercised on two fans. See [test notes](hardware-notes.md) for the observed failure and recovery cases. |
+| M2 Max MacBook Pro, Mac14,6, macOS 27.3 | Both fans returned to Auto on normal quit, force-quit and a paused client in development build 12. Sleep and helper restart still need live checks. See [test notes](hardware-notes.md). |
+| M1 Max MacBook Pro, MacBookPro18,2, macOS 27.2.1 | Build 14 installed and reported temperatures and both stationary fans. Mode 3 prevented initial control. A live transition to active cooling still needs testing. |
 | Other Apple silicon Macs with fans | Looking for reports from different chips and from a desktop with a single fan. |
 | Fanless Apple silicon Macs | Zero fans covered in simulation. Looking for a monitoring report. |
 

@@ -207,6 +207,31 @@ struct DiagnosticsTests {
         #expect(result.fans.first?.mode == nil)
     }
 
+    @Test func onlyObservedIdleModeCompletesScan() throws {
+        let source = Probe()
+        source.values["F0md"] = nil
+        source.values["F0Md"] = .byte(3)
+        source.values["F0Ac"] = .float(0)
+        source.values["F0Tg"] = .float(0)
+        let hardware = source.hardware()
+        let idle = try hardware.diagnostics()
+        #expect(!idle.partialScan)
+        #expect(idle.fans.first?.isIdle == true)
+
+        for key in ["F0Ac", "F0Tg"] {
+            for value: SMCValue? in [nil, .byte(0), .float(0.1)] {
+                source.values[key] = value
+                let result = try hardware.diagnostics()
+                #expect(result.partialScan)
+                #expect(result.fans.first?.isIdle == false)
+            }
+            source.values[key] = .float(0)
+        }
+        source.values["F0Md"] = nil
+        source.values["F0md"] = .byte(3)
+        #expect(try hardware.diagnostics().partialScan)
+    }
+
     @Test func ambiguousModeAloneMakesScanPartial() throws {
         let source = Probe()
         source.values["F0Md"] = .byte(0)

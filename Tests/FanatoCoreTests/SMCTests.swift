@@ -21,6 +21,7 @@ private final class FakeSMC: SMCTransport {
     var targetDelay = 0
     var throwAfterManual = false
     var pending: [Int: [String: SMCValue]] = [:]
+    var afterRead: ((String) -> Void)?
 
     func advance(_ interval: TimeInterval) {
         #expect(interval == 0.05)
@@ -41,6 +42,7 @@ private final class FakeSMC: SMCTransport {
     }
     func read(_ key: String) throws -> SMCValue? {
         if invalidRead == key { throw SMCError.invalid(key) }
+        defer { afterRead?(key) }
         return keys[key]
     }
     func write(_ key: String, _ value: SMCValue) throws {
@@ -1073,6 +1075,111 @@ struct SMCTests {
             fake.keys["F0Ac"] = value
             #expect(throws: (any Error).self) { try fake.hardware().snapshot() }
         }
+    }
+
+    @Test(arguments: [SensorProfile.generic, .m2Max])
+    func preflightWaitsUntilEveryFanIsAutomatic(_ profile: SensorProfile) throws {
+        let fake = FakeSMC()
+        fake.keys["F1md"] = nil
+        for id in 0...1 {
+            fake.keys["F\(id)Md"] = .byte(3)
+            fake.keys["F\(id)Tg"] = .float(0)
+        }
+        let monitor = SMCHardware(transport: fake, recovering: [], profile: profile, wait: fake.advance, persist: nil)
+        #expect(try monitor.waitingForFanWake())
+        fake.keys["F0Md"] = .byte(0)
+        fake.keys["F0Ac"] = .float(1500)
+        fake.keys["F0Tg"] = .float(1600)
+        #expect(try monitor.waitingForFanWake())
+        fake.keys["F1Md"] = .byte(0)
+        #expect(try !monitor.waitingForFanWake())
+        #expect(fake.ticks == 0)
+        #expect(fake.writes.isEmpty)
+    }
+
+    @Test func preflightChecksOtherFanEvenWhenFirstIsIdle() throws {
+        let fake = FakeSMC()
+        fake.keys["F0Md"] = .byte(3)
+        fake.keys["F0Tg"] = .float(0)
+        let hardware = fake.hardware()
+        #expect(try hardware.waitingForFanWake())
+        fake.keys["F1md"] = .byte(1)
+        let conflict = try #require(throws: FanControlError.self) { try hardware.waitingForFanWake() }
+        #expect(SMCHardware.conflictingFan(conflict) == 1)
+        #expect(conflict.localizedDescription.contains("already in manual mode"))
+        #expect(conflict.localizedDescription.contains("Auto"))
+        for value: SMCValue? in [nil, .byte(2), .byte(255), .float(0), .init(type: "ui8 ", bytes: [0, 0])] {
+            fake.keys["F1md"] = value
+            let error = try #require(throws: FanControlError.self) { try hardware.waitingForFanWake() }
+            #expect(SMCHardware.conflictingFan(error) == nil)
+        }
+        fake.keys["F1md"] = .byte(0)
+        fake.keys["F1Md"] = .byte(0)
+        #expect(throws: FanControlError.self) { try hardware.waitingForFanWake() }
+        fake.keys["F1Md"] = nil
+        fake.keys["F1Tg"] = nil
+        #expect(throws: SMCError.self) { try hardware.waitingForFanWake() }
+        #expect(fake.writes.isEmpty)
+        #expect(fake.journal.isEmpty)
+    }
+
+    @Test(arguments: [0, 1, 2, 3])
+    func preflightRechecksModeOnceIfFanWakesDuringRead(_ next: Int) throws {
+        let fake = FakeSMC()
+        fake.keys["F0Md"] = .byte(3)
+        var reads = 0
+        fake.afterRead = { [unowned fake] key in
+            if key == "F0Md" { reads += 1 }
+            if key == "F0Tg" { fake.keys["F0Md"] = .byte(UInt8(next)) }
+        }
+        let hardware = fake.hardware()
+        if next == 0 {
+            #expect(try !hardware.waitingForFanWake())
+        } else {
+            let error = try #require(throws: FanControlError.self) { try hardware.waitingForFanWake() }
+            #expect(SMCHardware.conflictingFan(error) == (next == 1 ? 0 : nil))
+        }
+        #expect(reads == 2)
+        #expect(fake.ticks == 0)
+        #expect(fake.writes.isEmpty)
+        #expect(fake.journal.isEmpty)
+    }
+
+    @Test func preflightRequiresObservedIdleSignature() {
+        let fake = FakeSMC()
+        let hardware = fake.hardware()
+        fake.keys["F0Md"] = .byte(3)
+        for key in ["F0Tg", "F0Ac"] {
+            for value: SMCValue? in [nil, .float(0.01), .float(-1), .float(.nan), .byte(0)] {
+                fake.keys[key] = value
+                #expect(throws: (any Error).self) { try hardware.waitingForFanWake() }
+            }
+            fake.keys[key] = .float(0)
+        }
+        fake.keys["F0Md"] = nil
+        fake.keys["F0md"] = .byte(3)
+        #expect(throws: FanControlError.self) { try hardware.waitingForFanWake() }
+        for count in [0, 3] {
+            fake.keys["FNum"] = .byte(UInt8(count))
+            #expect(throws: SMCError.self) { try hardware.waitingForFanWake() }
+        }
+        #expect(fake.writes.isEmpty)
+        #expect(fake.journal.isEmpty)
+    }
+
+    @Test func idleModeStillBlocksAcquisitionAndRecovery() {
+        let fake = FakeSMC()
+        fake.keys["F1md"] = nil
+        fake.keys["F1Md"] = .byte(3)
+        fake.keys["F1Tg"] = .float(0)
+        let helper = fake.hardware()
+        #expect(throws: FanControlError.self) { try helper.apply([2000, 2100]) }
+        #expect(helper.managed.isEmpty)
+        let recovering = SMCHardware(transport: fake, recovering: [1], wait: fake.advance) { fake.journal.append($0) }
+        #expect(throws: SMCError.self) { try recovering.restore() }
+        #expect(recovering.managed == [1])
+        #expect(fake.writes.isEmpty)
+        #expect(fake.journal.isEmpty)
     }
 
     @Test func modeCases() throws {

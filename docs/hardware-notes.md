@@ -88,4 +88,20 @@ One plausible cause is that both the first readback and the recovery read happen
 
 The build 12 session above ran for about three hours in total. After 5,145 decisions the helper stopped when the CPU sensor check failed. The panel showed a 256.9 °C outlier on `Tp1G` after three scans, with two readings affected. This is an invalid measurement. The raw triplets at the point of failure were not recorded, so the cause of the failed retry is unknown.
 
-The app logged a successful handoff and stayed in monitoring mode. There was no independent mode reading at the instant of the handoff. The next morning three read-only checks about three seconds apart showed `F0Md` and `F1Md` both at 3, with zero targets and zero measured RPM. The current driver only accepts modes 0 and 1. These later readings cannot establish the mode immediately after the stop.
+The app logged a successful handoff and stayed in monitoring mode. There was no independent mode reading at the instant of the handoff. The next morning three read-only checks about three seconds apart showed `F0Md` and `F1Md` both at 3, with zero targets and zero measured RPM. Build 12 accepted only modes 0 and 1. These later readings cannot establish the mode immediately after the stop.
+
+A six-minute read-only repeat completed 1,743 polls. Eight needed retries. Three outliers on `Tp02`, `Tp1m` and `Tp1q` each matched the firmware peak exactly on two consecutive attempts, then cleared on the third. No poll failed. This run did not reproduce the original `Tp1G` failure.
+
+### Returning control to macOS
+
+After a period with both fans in mode 3 and zero targets, an independent observer saw both mode keys change to 0 with targets of 1,350 and 1,522 RPM before either fan had started spinning. Both fans then spun up. This transition happened under macOS control. We waited for the Mac to cool before starting the checks below.
+
+With development build 12, a separate reader sampled both mode keys every half second. Each test began with both fans in manual mode. All three ended in Auto on both fans, confirmed again several seconds later.
+
+| Test | Helper log | Observation |
+| --- | --- | --- |
+| Normal quit | `clientStop` | Fans returned to Auto before reopening. A clean relaunch resumed adaptive cooling. |
+| Pause the menu app for nine seconds | `watchdog` | Both fans returned to Auto during the pause, about seven seconds after the last successful update. Resuming the app left cooling off. |
+| Force-quit the menu app | `disconnect` | Both modes returned to Auto within the next second. Relaunch stayed in monitoring mode. |
+
+We did not interrupt the privileged helper or put the machine to sleep. The results above describe the tested helper and client, not every Mac or a later build.

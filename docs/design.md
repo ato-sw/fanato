@@ -18,6 +18,12 @@ The first launch monitors the Mac. On quit, the client stops polling, asks the h
 
 The app consumes the request once. A fresh sample, valid settings, an authorized helper and the usual fan ownership checks are required. A failed check leaves control off. Switching off, sleeping, losing the helper or quitting after a fault does not schedule a restart. Opening another window on a running app never starts a second session. Demo mode is isolated from real preferences.
 
+## Waiting for stopped fans
+
+Two MacBook Pro models (Mac14,6 and MacBookPro18,2) reported uppercase fan mode keys with value 3 while speed and target were both zero. Fanato treats that combination as idle during startup. It waits for Auto without writing to the controller. On Mac14,6 both fans later entered Auto on their own. We have no guarantee that every Mac will do so or that it will happen before the selected temperature. See the [mode observations](hardware-notes.md#returning-control-to-macos).
+
+Mode 3 never counts as proof that a running Fanato session returned control to macOS. The helper still requires its usual mode and target checks for every fan.
+
 ## Matching sensors to the hardware
 
 On Mac14,6 the firmware exposes several strongly correlated readings per area. Fanato selects the channel that matched the firmware's `ftP*`, `ftE*` or `ftG*` index on this machine. The performance probes form two banks of eight, alongside an efficiency probe. Average the eight primary values in each active performance bank, then average those bank means and the efficiency reading with equal weight. This estimates the contribution of the three four-core groups. The GPU uses the mean of eight primary probes. Companion readings, auxiliary CPU probes and the CPU peak channel `TCMz` can raise the peak without changing the average.

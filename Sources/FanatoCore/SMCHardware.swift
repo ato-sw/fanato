@@ -250,7 +250,7 @@ public final class SMCHardware {
         }
     }
 
-    private func mode(_ id: Int) throws -> (key: String, manual: Bool) {
+    private func modeByte(_ id: Int) throws -> (key: String, value: Int) {
         guard (0...1).contains(id) else { throw SMCError.invalid("FNum") }
         let upper = "F\(id)Md", lower = "F\(id)md"
         let a = try transport.read(upper), b = try transport.read(lower)
@@ -259,10 +259,58 @@ public final class SMCHardware {
             throw FanControlError(id, "has unsupported mode keys (\(upper) and \(lower) \(status))")
         }
         let key = a == nil ? lower : upper
-        guard let state = try? value.byte(key), state <= 1 else {
+        guard let state = try? value.byte(key) else {
             throw FanControlError(id, "has unsupported mode \(key)=\(value.bytes) of type \(value.type)")
         }
-        return (key, state == 1)
+        return (key, state)
+    }
+
+    public static func conflictingFan(_ error: any Error) -> Int? {
+        (error as? FanControlError)?.conflictingFan
+    }
+
+    /// Read-only check before requesting control. An idle fan can wait for
+    /// macOS to wake it only if every other fan is idle or automatic.
+    public func waitingForFanWake() throws -> Bool {
+        let current = try fans()
+        guard !current.isEmpty else { throw SMCError.invalid("FNum") }
+        var waiting = false
+        for fan in current {
+            let id = fan.id
+            var state = try modeByte(id)
+            let target = try rpm("F\(id)Tg")
+            let reading = FanReading(id: id, modeKey: state.key, mode: state.value, rpm: fan.rpm,
+                                     target: target, minimum: fan.minimum, maximum: fan.maximum)
+            if reading.isIdle {
+                waiting = true
+                continue
+            }
+            if reading.hasIdleMode {
+                // macOS may wake the fan between the mode and target reads.
+                // Recheck once and require the same key to report Auto.
+                let latest = try modeByte(id)
+                guard latest.key == state.key else {
+                    throw FanControlError(id, "changed mode keys during startup")
+                }
+                state = latest
+            }
+            if state.value == 1 {
+                throw FanControlError(id, "was already in manual mode (\(state.key)=1)", conflict: true)
+            }
+            guard state.value == 0 else {
+                throw FanControlError(id, "has unsupported mode \(state.key)=\(state.value) at \(fan.rpm) RPM with target \(target) RPM")
+            }
+        }
+        return waiting
+    }
+
+    // Acquisition, verification and recovery only accept Auto and manual.
+    private func mode(_ id: Int) throws -> (key: String, manual: Bool) {
+        let state = try modeByte(id)
+        guard state.value <= 1 else {
+            throw FanControlError(id, "has unsupported mode \(state.key)=\(state.value)")
+        }
+        return (state.key, state.value == 1)
     }
 
     private func checkedMode(_ id: Int) throws -> (key: String, manual: Bool) {

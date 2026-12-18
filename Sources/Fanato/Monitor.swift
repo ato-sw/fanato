@@ -7,15 +7,23 @@ import SwiftUI
 private actor Reader {
     private var hardware: SMCHardware?
 
-    func sample() throws -> Snapshot? {
+    private func source() throws -> SMCHardware {
+        let source = try hardware ?? SMCHardware()
+        hardware = source
+        return source
+    }
+
+    func sample() throws -> Snapshot {
         do {
-            if hardware == nil { hardware = try SMCHardware() }
-            return try hardware?.snapshot()
+            return try source().snapshot()
         } catch {
             hardware = nil
             throw error
         }
     }
+
+    // A fan mode conflict must not reset learned temperature sensor history.
+    func waitingForFanWake() throws -> Bool { try source().waitingForFanWake() }
 }
 
 @MainActor protocol HelperLink {
@@ -77,6 +85,9 @@ extension NSXPCConnection: HelperLink {
     private(set) var blocker: String?
     var notice: String? {
         if let blocker { return error?.contains(blocker) == true ? nil : blocker }
+        if waitingForFans {
+            return "macOS controls cooling until all fans report Auto. They may stay idle even above your target."
+        }
         // A new peak can arrive while the previous fan target is still active.
         // Report maximum cooling only once the helper has confirmed it.
         guard let sample, let decision = state.decision,
@@ -94,6 +105,10 @@ extension NSXPCConnection: HelperLink {
     private(set) var uncertain = false
     private var service: SMAppService { .daemon(plistName: FanatoID.helper + ".plist") }
     private let read: @MainActor () async throws -> Snapshot?
+    private let waitingForFanWake: @MainActor () async throws -> Bool
+    // A switch-off and restart can occur within one read, before a session exists.
+    private var startRequest: UUID?
+    private(set) var waitingForFans = false
     private let demoLink: (@MainActor () -> HelperLink)?
     private let helperTimeout: Duration
     private let readTimeout: Duration
@@ -109,7 +124,7 @@ extension NSXPCConnection: HelperLink {
     private enum Relaunch: Equatable {
         case none
         case pending                    // Consumed a prior clean exit, waiting for preflight.
-        case restoring                  // Connected after preflight, awaiting the first decision.
+        case restoring                  // Waiting for the fans or the first decision.
         case handingOff(MenuState.Request?) // A queued update must also succeed.
         case cleanExit                  // Only applicationWillTerminate can persist this.
     }
@@ -123,9 +138,14 @@ extension NSXPCConnection: HelperLink {
          preferences: UserDefaults? = nil, coolingLog: CoolingLog? = nil,
          demoLink: (@MainActor () -> HelperLink)? = nil,
          now: @escaping @MainActor () -> ContinuousClock.Instant = { .now },
+         waitingForFanWake: (@MainActor () async throws -> Bool)? = nil,
          read: (@MainActor () async throws -> Snapshot?)? = nil) {
         let reader = Reader()
         self.read = read ?? { try await reader.sample() }
+        self.waitingForFanWake = waitingForFanWake ?? {
+            if demo { return false }
+            return try await reader.waitingForFanWake()
+        }
         self.demoLink = demoLink
         self.helperTimeout = helperTimeout
         self.readTimeout = readTimeout
@@ -158,6 +178,7 @@ extension NSXPCConnection: HelperLink {
                known.isValid, known == settings, canRelaunch {
                 claimRelaunch()
                 relaunch = .pending
+                startRequest = UUID()
             }
         }
     }
@@ -196,12 +217,13 @@ extension NSXPCConnection: HelperLink {
     // Keep context before and after control. Capture faults and recoveries
     // immediately, without duplicating repeated readings or decision records.
     private func recordMonitoring(reason: CoolingLogEntry.Reason?) {
-        guard logCoolingData, session == nil, !state.enabled else { return }
+        guard logCoolingData, session == nil, !state.enabled || waitingForFans else { return }
         let time = now()
         if let lastMonitorLog, lastMonitorLog.reason == reason,
            time - lastMonitorLog.time < .seconds(10) { return }
         lastMonitorLog = (time, reason)
-        record(reason == nil ? .monitor : .failure, reason: reason)
+        let event: CoolingLogEntry.Event = waitingForFans ? .waiting : .monitor
+        record(reason == nil ? event : .failure, reason: reason)
     }
 
     private static func requirement(_ id: String) -> String {
@@ -237,6 +259,7 @@ extension NSXPCConnection: HelperLink {
     func readSample(_ load: @MainActor () async throws -> Snapshot?) async {
         let token = UUID()
         let readingSession = session
+        let request = startRequest
         generation = token
         let deadline = ContinuousClock.now + readTimeout
         freshness = Task {
@@ -252,6 +275,14 @@ extension NSXPCConnection: HelperLink {
             reading = nil
             readFailure = (error.localizedDescription, Self.sensorLogReason(error))
         }
+        // Both reads share a deadline. Only a fresh, valid sample can be
+        // paired with an Auto check, and only before the first command.
+        var wake: Result<Bool, Error>?
+        if generation == token, request != nil, request == startRequest,
+           MenuState.blocker(reading, hot: false) == nil {
+            do { wake = .success(try await waitingForFanWake()) }
+            catch { wake = .failure(error) }
+        }
         guard generation == token else { return }
         freshness?.cancel()
         freshness = nil
@@ -266,12 +297,8 @@ extension NSXPCConnection: HelperLink {
         blocker = readFailure?.message ?? MenuState.blocker(reading, hot: hot)
         if signed { status = service.status }
         if resumePending {
-            // One attempt only. start() enforces the usual authorization and
-            // sensor checks. A subsequent fresh poll initiates actual control.
             relaunch = .restoring
-            if settings.isValid && ownsRelaunch { start() }
-            if state.enabled { return }
-            relaunch = .none
+            state.start()
         }
         let fault: CoolingLogEntry.Reason? = blocker == nil ? nil : (hot && reading != nil ? .thermalPressure : .sensor)
         guard state.enabled else {
@@ -284,6 +311,11 @@ extension NSXPCConnection: HelperLink {
             return
         }
         guard !stopping, session == readingSession else { return }
+        if let startRequest {
+            guard request == startRequest, let wake else { return }
+            finishPreflight(wake)
+            return
+        }
         // A delayed poll may arrive after the helper's six-second watchdog.
         // Even a successful stop then says nothing about the previous session.
         if let heartbeat, now() - heartbeat >= .seconds(6) {
@@ -312,8 +344,8 @@ extension NSXPCConnection: HelperLink {
     func beginQuit() {
         guard !quitting else { return }
         quitting = true
-        if resumePending {
-            // A clean re-quit before preflight never acquired the fans.
+        if resumePending || (waitingForFans && !uncertain) {
+            // A pending relaunch or confirmed idle wait has no fans to release.
             relaunch = .cleanExit
         } else if state.enabled, !uncertain, session != nil, let heartbeat, now() - heartbeat < .seconds(6),
                   state.decision != nil || relaunch == .restoring {
@@ -372,30 +404,62 @@ extension NSXPCConnection: HelperLink {
     }
 
     func start() {
-        guard !quitting, !stopping, !state.enabled else { return }
-        if resumePending { relaunch = .none }
+        guard !quitting, !stopping, !state.enabled, !resumePending else { return }
         guard demo || (signed && service.status == .enabled), sample != nil, blocker == nil else {
             clearSavedRelaunch()
             return
         }
         error = nil
-        if demo {
-            if let demoLink {
-                connect(demoLink())
-                return
-            }
-            state.start()
+        state.start()
+        if demo && demoLink == nil {
             update()
             return
         }
-        let link = NSXPCConnection(machServiceName: FanatoID.helper, options: .privileged)
-        link.remoteObjectInterface = NSXPCInterface(with: FanatoXPC.self)
-        link.setCodeSigningRequirement(Self.requirement(FanatoID.helper))
-        connect(link)
+        claimRelaunch()
+        startRequest = UUID()
+    }
+
+    private func finishPreflight(_ wake: Result<Bool, Error>) {
+        guard preferences == nil || ownsRelaunch else {
+            stop("Another copy of Fanato requested cooling.", reason: .busy)
+            return
+        }
+        guard settings.isValid else {
+            stop("Invalid cooling settings.", reason: .invalidInput)
+            return
+        }
+        switch wake {
+        case .success(false):
+            if let demoLink {
+                connect(demoLink())
+            } else {
+                let link = NSXPCConnection(machServiceName: FanatoID.helper, options: .privileged)
+                link.remoteObjectInterface = NSXPCInterface(with: FanatoXPC.self)
+                link.setCodeSigningRequirement(Self.requirement(FanatoID.helper))
+                connect(link)
+            }
+            update()
+        case _ where uncertain:
+            // A failed handoff may have left our own fans in manual mode.
+            // Only a positive Auto check permits a new attempt.
+            stop("Fan control is unconfirmed. Check Diagnostics and wait for all fans to show Auto before retrying.",
+                 reason: .handoffUnconfirmed)
+        case .failure(let error):
+            if let fan = SMCHardware.conflictingFan(error) {
+                stop("Fan \(fan + 1) was already in manual mode. " + Self.manualAdvice, reason: .manualMode)
+            } else {
+                stop(error.localizedDescription, reason: .hardware, logReason: "Fan mode check failed.")
+            }
+        case .success(true):
+            if !waitingForFans { lastMonitorLog = nil }
+            waitingForFans = true
+            recordMonitoring(reason: nil)
+        }
     }
 
     func connect(_ link: HelperLink) {
-        claimRelaunch()
+        startRequest = nil
+        waitingForFans = false
         let id = UUID()
         session = id
         preflightToken = nil
@@ -408,11 +472,10 @@ extension NSXPCConnection: HelperLink {
         state.start()
         lastMonitorLog = nil
         record(.start, reason: relaunch == .restoring ? .relaunch : nil)
-        // The next fresh sample initiates control.
     }
 
     func update() {
-        guard let token = state.beginUpdate(for: settings.sensor) else { return }
+        guard startRequest == nil, let token = state.beginUpdate(for: settings.sensor) else { return }
         if demo && connection == nil {
             state.complete(token, decision: Decision(baseline: settings.sensor == .cpu ? 38 : 34, rpms: [2410, 2280]))
             return
@@ -489,6 +552,9 @@ extension NSXPCConnection: HelperLink {
     // Keep the full error in the panel. Do not publish free-form SMC or
     // helper errors to the system log.
     func stop(_ message: String? = nil, reason: CoolingLogEntry.Reason = .user, logReason: String? = nil) {
+        startRequest = nil
+        if waitingForFans { lastMonitorLog = nil }
+        waitingForFans = false
         if reason != .quit {
             if state.enabled || reason == .user || resumePending { clearSavedRelaunch() }
             relaunch = .none

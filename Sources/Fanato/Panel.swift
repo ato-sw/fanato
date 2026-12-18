@@ -92,9 +92,10 @@ struct Panel: View {
 
     private var owner: String {
         if model.stopping { return "Returning control to macOS…" }
-        if model.resumePending { return "Checking sensors…" }
-        if model.state.enabled { return model.state.decision == nil ? "Starting…" : "Fanato controls the fans" }
         if model.uncertain { return "Fan control unconfirmed" }
+        if model.resumePending { return "Checking sensors…" }
+        if model.waitingForFans { return "Waiting for fans" }
+        if model.state.enabled { return model.state.decision == nil ? "Starting…" : "Fanato controls the fans" }
         return "Monitoring only"
     }
 }

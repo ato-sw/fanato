@@ -52,6 +52,14 @@ public struct FanReading: Sendable, Equatable {
     public let minimum: Double?
     public let maximum: Double?
 
+    var hasIdleMode: Bool {
+        (0...1).contains(id) && modeKey == "F\(id)Md" && mode == 3
+    }
+
+    /// The stopped state observed on M1 Max and M2 Max. This does not
+    /// establish that a fan has returned to automatic control.
+    public var isIdle: Bool { hasIdleMode && rpm == 0 && target == 0 }
+
     public init(id: Int, modeKey: String?, mode: Int?, rpm: Double?, target: Double?,
                 minimum: Double?, maximum: Double?) {
         self.id = id
@@ -188,9 +196,10 @@ private extension DiagnosticTransport {
                     mode = try (a ?? b)?.byte(key)
                 }
             } catch { partial = true }
-            if mode != 0 && mode != 1 { partial = true }
-            fans.append(FanReading(id: id, modeKey: modeKey, mode: mode, rpm: speed("Ac"),
-                                   target: speed("Tg"), minimum: speed("Mn"), maximum: speed("Mx")))
+            let fan = FanReading(id: id, modeKey: modeKey, mode: mode, rpm: speed("Ac"),
+                                 target: speed("Tg"), minimum: speed("Mn"), maximum: speed("Mx"))
+            if mode != 0 && mode != 1 && !fan.isIdle { partial = true }
+            fans.append(fan)
         }
         var testMode: Int?
         do {

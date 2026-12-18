@@ -1,5 +1,5 @@
 import Foundation
-import FanatoCore
+@testable import FanatoCore
 import Testing
 @testable import Fanato
 
@@ -128,7 +128,8 @@ import Testing
             model.settings = settings
             model.start()
         }
-        #expect(!model.resumePending && model.state.enabled && link.updates == 0)
+        #expect(!model.resumePending && model.state.enabled)
+        #expect(link.updates == (launch == 1 ? 0 : 1))
         try await confirmFanCommand(model, link)
         let request = try #require(link.request)
         let payload = try JSONDecoder().decode(CoolingRequest.self, from: request)
@@ -238,9 +239,11 @@ import Testing
 
     let starting = prefs.launch(link)
     await starting.readSample { thermalSample(66) }
-    #expect(starting.state.enabled && link.updates == 0)
+    #expect(starting.state.enabled && link.updates == 1)
     let quit = Task { await starting.shouldQuit { false } }
     await waitUntil { link.stopped != nil }
+    let decision = Decision(baseline: 40, rpms: [2250])
+    link.reply?(try JSONEncoder().encode(ControlReply(decision: decision, error: nil)))
     link.stopped?(nil)
     let accepted = await quit.value
     #expect(accepted && link.invalidated && !prefs.armed)
@@ -706,6 +709,155 @@ private func thermalSample(_ gpu: Double) -> Snapshot {
              hottestKeys: [.gpu: "Tg05"])
 }
 
+@Test func menuDiagnosticsDistinguishesIdleFromUnknownModes() {
+    func label(_ mode: Int, target: Double = 0) -> String {
+        FanReading(id: 1, modeKey: "F1Md", mode: mode, rpm: 0, target: target,
+                   minimum: 1200, maximum: 5600).modeLabel
+    }
+    #expect(label(3) == "Idle · F1Md=3")
+    #expect(label(3, target: 1200) == "Unknown · F1Md=3")
+    #expect(label(0) == "Auto · F1Md=0")
+    #expect(label(1) == "Manual · F1Md=1")
+}
+
+@Test @MainActor func menuWaitsWithoutHelperUntilFreshAutoCheck() async throws {
+    let link = FakeLink()
+    let log = temporaryCoolingLog()
+    defer { try? FileManager.default.removeItem(at: log.directory) }
+    var clock = ContinuousClock.now
+    var checks = 0
+    let model = Monitor(demo: true, coolingLog: log, demoLink: { link }, now: { clock },
+                        waitingForFanWake: { checks += 1; return checks <= 3 })
+    await model.readSample { thermalSample(60) }
+    #expect(checks == 0)
+    model.logCoolingData = true
+    model.start()
+    for _ in 0..<3 {
+        await model.readSample { thermalSample(95) }
+        #expect(model.waitingForFans && model.state.enabled)
+        #expect(model.notice?.contains("macOS controls") == true)
+        #expect(model.state.pending == nil && model.state.decision == nil)
+        #expect(link.lost == nil && link.updates == 0 && link.stopped == nil)
+        clock += .seconds(5)
+    }
+    model.settings.sensor = .gpu
+    model.update()
+    #expect(model.state.decision == nil && link.lost == nil)
+    try await confirmFanCommand(model, link)
+    #expect(!model.waitingForFans && model.notice == nil)
+    #expect(checks == 4 && link.updates == 1)
+    let request = try #require(link.request)
+    #expect(try JSONDecoder().decode(CoolingRequest.self, from: request).settings.sensor == .gpu)
+    await model.readSample { thermalSample(71) }
+    #expect(checks == 4 && link.updates == 2)
+    // A failure from an actual write is final, even if it mentions mode 3.
+    let failure = ControlReply(decision: nil, error: "Unexpected F0Md=3", stopReason: .fanVerification)
+    link.reply?(try JSONEncoder().encode(failure))
+    await waitUntil { model.stopping }
+    link.stopped?(nil)
+    await waitUntil { link.invalidated }
+    await model.readSample { thermalSample(62) }
+    #expect(model.error == failure.error && !model.state.enabled && checks == 4)
+    let entries = try await rows(in: log)
+    #expect(entries.prefix(4).map(\.event) == ["enabled", "waiting", "waiting", "start"])
+    #expect(entries.filter { $0.event == "waiting" }.allSatisfy { $0.session == nil })
+}
+
+@Test(arguments: ["off", "sleep", "sensor", "manual", "unsupported", "superseded"])
+@MainActor func menuWaitingDisarmsWithoutRetry(_ cause: String) async throws {
+    let prefs = try RelaunchPreferences()
+    defer { prefs.clear() }
+    try prefs.arm()
+    let link = FakeLink()
+    var checks = 0
+    let model = Monitor(demo: true, preferences: prefs.store, demoLink: { link }, waitingForFanWake: {
+        checks += 1
+        if checks == 1 { return true }
+        if cause == "manual" { throw FanControlError(1, "manual", conflict: true) }
+        if cause == "unsupported" { throw FanControlError(0, "has unsupported mode F0Md=2") }
+        return false
+    })
+    await model.readSample { thermalSample(70) }
+    #expect(model.waitingForFans && !prefs.armed)
+    switch cause {
+    case "off": model.stop()
+    case "sleep": model.suspend()
+    case "sensor": await model.readSample { nil }
+    case "superseded":
+        let other = prefs.launch(FakeLink())
+        other.start()
+    default: break
+    }
+    for _ in 0..<3 { await model.readSample { thermalSample(70) } }
+    if cause == "manual" { #expect(model.error?.contains("Fan 2 was already in manual mode") == true) }
+    if cause == "unsupported" { #expect(model.error?.contains("F0Md=2") == true) }
+    #expect(!model.state.enabled && !model.waitingForFans && !model.stopping)
+    #expect(link.lost == nil && link.updates == 0 && link.stopped == nil)
+    model.beginQuit()
+    model.willTerminate()
+    #expect(!prefs.armed)
+}
+
+@Test @MainActor func menuWaitingCanResumeAfterCleanQuit() async throws {
+    let prefs = try RelaunchPreferences()
+    defer { prefs.clear() }
+    let link = FakeLink()
+    let model = Monitor(demo: true, preferences: prefs.store, demoLink: { link }, waitingForFanWake: { true })
+    model.start()
+    await model.readSample { thermalSample(63) }
+    #expect(model.waitingForFans)
+    model.beginQuit()
+    #expect(!model.stopping && !model.waitingForFans && link.lost == nil && !prefs.armed)
+    model.willTerminate()
+    #expect(prefs.armed)
+    let next = prefs.launch(link)
+    try await confirmFanCommand(next, link)
+    #expect(link.updates == 1 && !prefs.armed)
+    next.stop()
+    link.stopped?(nil)
+    await waitUntil { link.invalidated }
+}
+
+@Test(arguments: ["restart", "timeout", "sleep", "quit"])
+@MainActor func menuLateAutoCheckCannotStartCooling(_ cause: String) async throws {
+    let link = FakeLink()
+    let reader = BlockedReader()
+    let model = Monitor(demo: true, readTimeout: .milliseconds(300), demoLink: { link },
+                        waitingForFanWake: { _ = await reader.read(); return false })
+    model.start()
+    let poll = Task { await model.readSample { thermalSample(63) } }
+    await waitUntil { reader.pending != nil }
+    switch cause {
+    case "restart": model.stop(); model.start()
+    case "timeout": await waitUntil { model.sample == nil }
+    case "sleep": model.suspend()
+    default: model.beginQuit()
+    }
+    reader.pending?.resume(returning: nil)
+    await poll.value
+    #expect(model.state.enabled == (cause == "restart"))
+    #expect(link.lost == nil && link.updates == 0)
+}
+
+@Test(arguments: ["idle", "manual", "unsupported"])
+@MainActor func menuNonAutoFansCannotConfirmFailedHandoff(_ cause: String) async {
+    let first = FakeLink()
+    let next = FakeLink()
+    let model = Monitor(demo: true, demoLink: { next }, waitingForFanWake: {
+        if cause == "idle" { return true }
+        throw FanControlError(0, cause, conflict: cause == "manual")
+    })
+    model.connect(first)
+    model.stop()
+    first.stopped?("Could not restore automatic mode.")
+    await waitUntil { model.uncertain }
+    model.start()
+    await model.readSample { thermalSample(60) }
+    #expect(model.uncertain && !model.waitingForFans && !model.state.enabled)
+    #expect(model.error?.contains("unconfirmed") == true && next.lost == nil)
+    #expect(model.error?.contains(Monitor.manualAdvice) == false)
+}
+
 @Test @MainActor func menuHotStartContinuesThroughPeaks() async throws {
     let link = FakeLink()
     let model = Monitor(demo: true, demoLink: { link })
@@ -848,9 +1000,10 @@ private func thermalSample(_ gpu: Double) -> Snapshot {
     for _ in 0..<3 { await model.readSample { thermalSample(63) } }
     #expect(!model.state.enabled)
     model.start()
-    #expect(model.preflightToken == nil)
+    #expect(model.preflightToken != nil)
     #expect(next.updates == 0)
     await model.readSample { thermalSample(63) }
+    #expect(model.preflightToken == nil)
     #expect(next.updates == 1)
     #expect(first.updates == 1)
     model.stop()

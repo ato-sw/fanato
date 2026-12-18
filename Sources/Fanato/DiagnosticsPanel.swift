@@ -69,17 +69,18 @@ extension Diagnostics {
     ], ftst: 0, enumeratedKeyCount: 1514, profile: .m2Max)
 }
 
-private extension FanReading {
+extension FanReading {
     var modeLabel: String {
         let label = switch mode {
         case 0: "Auto"
         case 1: "Manual"
+        case 3 where isIdle: "Idle"
         default: "Unknown"
         }
         return "\(label) · \(modeKey ?? "Mode")=\(mode.map(String.init) ?? "—")"
     }
 
-    var speeds: String {
+    fileprivate var speeds: String {
         func formatRPM(_ value: Double?) -> String { value.map { String(format: "%.0f", $0) } ?? "—" }
         return "\(formatRPM(rpm)) RPM · Target \(formatRPM(target)) · Range \(formatRPM(minimum))–\(formatRPM(maximum))"
     }

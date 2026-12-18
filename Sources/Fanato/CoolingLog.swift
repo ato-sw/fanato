@@ -7,7 +7,7 @@ import Observation
 /// in decision.trace. Never retain arbitrary errors, XPC payloads or app names.
 struct CoolingLogEntry: Encodable, Sendable {
     enum Event: String, Encodable, Sendable {
-        case monitor, start, decision, stop, handoff, failure, enabled, disabled
+        case monitor, waiting, start, decision, stop, handoff, failure, enabled, disabled
     }
 
     enum Reason: String, Encodable, Sendable {
