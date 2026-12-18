@@ -10,7 +10,7 @@ Fanato is a free, open-source fan controller for Mac. Set a temperature you’d 
 
 Requires **Apple silicon and macOS 27 or later**. Fanless Macs are limited to temperature monitoring.
 
-Check [GitHub Releases](https://github.com/ato-sw/fanato/releases) for a signed DMG. Open the disk image, drag Fanato to Applications and launch it from there.
+[Download the latest release](https://github.com/ato-sw/fanato/releases/latest) and open the signed DMG. Drag Fanato to Applications, eject the disk image and launch Fanato from Applications.
 
 Fanato starts in monitoring mode. Click the menu bar icon and choose **CPU** or **GPU**. Select **Show temperature in menu bar** to keep the average visible when you close the panel. Monitoring needs no helper.
 
@@ -32,8 +32,10 @@ Switch off cooling or quit Fanato to return control to macOS. After a clean quit
 
 If you see **Fan control unconfirmed**, stop heavy work and check **Diagnostics**. Verify that every fan shows **Auto** before trying again.
 
-## Help and development
+## Feedback and support
 
-[Report an issue](https://github.com/ato-sw/fanato/issues/new) with your Mac model, macOS and Fanato versions, and what happened. Use **Diagnostics → Copy all** to include relevant readings.
+[Share feedback](https://github.com/ato-sw/fanato/issues/new?template=feedback.yml) or [report a bug](https://github.com/ato-sw/fanato/issues/new?template=bug.yml). If the fans behaved unexpectedly, our [reporting guide](docs/reporting-issues.md) shows which readings to include and what to keep private.
+
+## Development
 
 [Build from source](docs/release.md#local-builds) · [How cooling works](docs/design.md) · [Hardware testing](docs/hardware-validation.md) · [Releases](docs/release.md) · [MIT license](LICENSE) © 2026 Ato LLC

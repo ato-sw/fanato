@@ -1,0 +1,44 @@
+name: Report a bug
+description: Tell us what went wrong with Fanato on your Mac.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping us troubleshoot. A one-time observation is enough. Please don’t stress-test your Mac to reproduce a problem.
+
+        **Reports are public.** Remove serial numbers, usernames, file paths and other private details from text and screenshots. Leave out full logs.
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What happened, and what did you expect?
+      description: Include the exact status or error shown under **Adaptive cooling**, if any.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: What led up to it?
+      description: Share any steps you remember and how often you’ve seen this happen.
+  - type: input
+    id: setup
+    attributes:
+      label: Mac model, chip, macOS version and Fanato version
+      description: Check **About This Mac**. For Fanato, select the app in Finder and press **⌘I**. Include the build number if known.
+      placeholder: MacBook Pro, M2 Max, macOS 27.3, Fanato 1.0.0 (build 16)
+    validations:
+      required: true
+  - type: input
+    id: cooling
+    attributes:
+      label: Cooling settings, if relevant
+      description: Mention any helper approval prompts or other fan utilities in use.
+      placeholder: Adaptive cooling on, CPU, Target 70 °C, Full speed 90 °C
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics excerpt (optional)
+      description: |
+        For fan or temperature issues, use **Diagnostics → Copy all** and review the text privately.
+        Share the summary, CPU and GPU averages and peaks, and any fan lines. If an error names a sensor, include its row.
+        Say when you copied the readings. See the [reporting guide](https://github.com/ato-sw/fanato/blob/main/docs/reporting-issues.md).
+      render: text
