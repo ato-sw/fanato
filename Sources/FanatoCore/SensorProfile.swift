@@ -3,6 +3,7 @@ import Foundation
 /// The same SMC key can represent different sensors on different chips.
 public enum SensorProfile: Sendable {
     case generic
+    case m1Max
     case m2Max
 
     static let current: SensorProfile = {
@@ -13,10 +14,33 @@ public enum SensorProfile: Sendable {
     }()
 
     static func profile(for model: String) -> SensorProfile {
-        model == "Mac14,6" ? .m2Max : .generic
+        switch model {
+        case "MacBookPro18,2": .m1Max
+        case "Mac14,6": .m2Max
+        default: .generic
+        }
     }
 
-    var name: String { self == .m2Max ? "M2 Max · Mac14,6" : "Generic Apple silicon" }
+    var name: String {
+        switch self {
+        case .generic: "Generic Apple silicon"
+        case .m1Max: "M1 Max · MacBookPro18,2"
+        case .m2Max: "M2 Max · Mac14,6"
+        }
+    }
+
+    // MacBookPro18,2 reports four pairs with the second channel about
+    // 9.2 °C warmer. Use that channel for the mean and both for protection.
+    private static let m1Graphics = [
+        ["Tg04", "Tg05"], ["Tg0C", "Tg0D"], ["Tg0K", "Tg0L"], ["Tg0S", "Tg0T"]
+    ]
+
+    func isInactiveGPUReading(_ key: String, value: Double, readings: [String: Double]) -> Bool {
+        guard self == .m1Max, let pair = Self.m1Graphics.first(where: { $0.contains(key) }) else { return false }
+        // The offset was observed to one decimal place. It can only
+        // explain an unavailable primary, never supply a temperature.
+        return value == 0 || (key == pair[1] && readings[pair[0]] == 0 && abs(value - 9.2) < 0.05)
+    }
 
     // Observed on Mac14,6. Each triplet/pair is a set of correlated readings,
     // not three/two separate cores. The middle CPU and second GPU readings
@@ -49,7 +73,19 @@ public enum SensorProfile: Sendable {
         .gpu: graphics.flatMap { $0 }
     ]
 
-    var keys: [Sensor: [String]] { self == .m2Max ? Self.m2Keys : SMCHardware.candidates }
+    var keys: [Sensor: [String]] {
+        switch self {
+        case .generic: SMCHardware.candidates
+        case .m1Max: [.cpu: SMCHardware.candidates[.cpu, default: []], .gpu: Self.m1Graphics.flatMap { $0 }]
+        case .m2Max: Self.m2Keys
+        }
+    }
+
+    // The M1 CPU still uses generic discovery. Only a known layout
+    // requires every key to be present on the very first poll.
+    func requiresAllKeys(_ group: Sensor) -> Bool {
+        self == .m2Max || (self == .m1Max && group == .gpu)
+    }
 
     struct Probe: Sendable {
         let category: String
@@ -83,6 +119,10 @@ public enum SensorProfile: Sendable {
     }()
 
     func probe(_ key: String, group: Sensor?) -> Probe {
+        if self == .m1Max, group == .gpu, let index = Self.m1Graphics.firstIndex(where: { $0.contains(key) }) {
+            let primary = Self.m1Graphics[index][1] == key
+            return Probe(category: "GPU", name: "GPU probe \(index + 1)" + (primary ? "" : " · A"), averaged: primary)
+        }
         if self == .m2Max, let probe = Self.m2Probes[key] { return probe }
         if ["TB0T", "TB1T", "TB2T"].contains(key) {
             return Probe(category: "Battery", name: "Battery temperature", averaged: false)
@@ -93,7 +133,7 @@ public enum SensorProfile: Sendable {
         case .gpu: category = "GPU"
         case nil: category = "Other"
         }
-        return Probe(category: category, name: nil, averaged: self == .generic && group != nil)
+        return Probe(category: category, name: nil, averaged: group.map { !requiresAllKeys($0) } ?? false)
     }
 
     /// Give each active four-core bank one vote. A simple mean across all
@@ -101,6 +141,10 @@ public enum SensorProfile: Sendable {
     func average(_ group: Sensor, readings: [String: Double]) -> Double? {
         func mean(_ values: [Double]) -> Double? {
             values.isEmpty ? nil : values.reduce(0, +) / Double(values.count)
+        }
+        if self == .m1Max, group == .gpu {
+            let values = Self.m1Graphics.compactMap { readings[$0[1]] }
+            return values.count == Self.m1Graphics.count ? mean(values) : nil
         }
         guard self == .m2Max else { return mean(readings.keys.sorted().compactMap { readings[$0] }) }
         if group == .gpu { return mean(Self.graphics.compactMap { readings[$0[1]] }) }

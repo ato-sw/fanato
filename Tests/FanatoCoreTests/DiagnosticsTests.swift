@@ -44,6 +44,34 @@ private final class Probe: SMCTransport, DiagnosticTransport {
 }
 
 struct DiagnosticsTests {
+    @Test func m1DiagnosticsUsePairedGPUAndDiscoveredCPUKeys() throws {
+        let source = Probe()
+        for key in ["Tg04", "Tg0C", "Tg0K", "Tg0S"] { source.values[key] = .float(31) }
+        for key in ["Tg05", "Tg0D", "Tg0L", "Tg0T"] { source.values[key] = .float(41) }
+        source.values["Tg04"] = .float(0)
+        source.values["Tg0S"] = .float(91)
+        let hardware = SMCHardware(transport: source, recovering: [], profile: .m1Max, wait: { _ in }, persist: nil)
+        let result = try hardware.diagnostics()
+        #expect(!result.partialScan)
+        #expect(result.profileName == "M1 Max · MacBookPro18,2")
+        #expect(result.average(.cpu) == 60)
+        #expect(result.average(.gpu) == 41)
+        #expect(result.peak(.gpu)?.key == "Tg0S")
+        let rows = Dictionary(uniqueKeysWithValues: result.temperatures.map { ($0.key, $0) })
+        #expect(rows["Tg04"]?.status == "Possible sentinel")
+        #expect(rows["Tg0S"]?.status == "Peak only")
+        #expect(rows["Tg0T"]?.status == "Average")
+        #expect(rows["Tg0T"]?.name == "GPU probe 4")
+        let sample = try hardware.snapshot()
+        #expect(sample.temperatures == [.cpu: 60, .gpu: 41])
+        #expect(sample.peaks[.gpu] == 91)
+        source.values["Tg0L"] = nil
+        let partial = try hardware.diagnostics()
+        #expect(partial.partialScan)
+        #expect(partial.temperatures.first { $0.key == "Tg0L" }?.status == "Unavailable")
+        #expect(partial.average(.gpu) == nil)
+    }
+
     @Test func m2DiagnosticsUseTheControllerProfile() throws {
         let source = Probe()
         for key in SensorProfile.m2Max.keys.values.joined() { source.values[key] = .float(60) }

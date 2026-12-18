@@ -109,7 +109,15 @@ public final class SMCHardware {
     }
 
     public static func sensorLogReason(_ error: any Error) -> String? {
-        (error as? SensorIssue)?.errorDescription
+        if canWaitForGPU(error) { return error.localizedDescription }
+        return (error as? SensorIssue)?.errorDescription
+    }
+
+    /// Only a read-only startup check may wait. An active session must
+    /// still stop and restore automatic control on this error.
+    public static func canWaitForGPU(_ error: any Error) -> Bool {
+        if case SMCError.inactiveGPU = error { return true }
+        return false
     }
 
     private func readTemperature(_ key: String) throws -> Double? {
@@ -133,8 +141,10 @@ public final class SMCHardware {
         var nextMeasured = measured
         var rejectedSpike: (key: String, value: Double)?
         var movedSpike: (from: String, to: String)?
+        var inactiveGPU: SMCError?
         var cpuAttempts = 0
         for (sensor, candidates) in profile.keys {
+            let requiresAll = profile.requiresAllKeys(sensor)
             let keys = liveKeys[sensor] ?? candidates
             var primaryPeak: (key: String, value: Double)?
             var beforeRefresh: SensorProfile.MirroredIdleSpike?
@@ -147,7 +157,7 @@ public final class SMCHardware {
                 var spikes: [String] = []
                 for key in keys {
                     guard let temperature = try readTemperature(key) else {
-                        if profile != .generic || liveKeys[sensor] != nil { loss = loss ?? .missing(key) }
+                        if requiresAll || liveKeys[sensor] != nil { loss = loss ?? .missing(key) }
                         continue
                     }
                     if temperature > 125 { spikes.append(key) }
@@ -159,7 +169,7 @@ public final class SMCHardware {
                 }
                 // Only a verified layout can establish an idle bank on a cold start.
                 let inactive = sensor == .cpu ? profile.inactiveCPUKeys(readings.filter {
-                    profile != .generic || nextMeasured.contains($0.key) || ($0.value >= 15 && $0.value != 40)
+                    requiresAll || nextMeasured.contains($0.key) || ($0.value >= 15 && $0.value != 40)
                 }) : []
                 var valid: [String: Double] = [:]
                 var primaryCount = 0
@@ -167,7 +177,14 @@ public final class SMCHardware {
                 for key in keys {
                     guard let temperature = readings[key], temperature <= 125 else { continue }
                     guard temperature >= 15, temperature != 40 || confirmed.contains(key) else {
-                        if profile != .generic || nextMeasured.contains(key), !inactive.contains(key) {
+                        // Resample the entire GPU before disregarding a zero
+                        // secondary channel. Every primary remains mandatory.
+                        if attempt > 0, sensor == .gpu,
+                           profile.isInactiveGPUReading(key, value: temperature, readings: readings) {
+                            if profile.probe(key, group: sensor).averaged {
+                                inactiveGPU = inactiveGPU ?? .inactiveGPU(key, temperature)
+                            }
+                        } else if requiresAll || nextMeasured.contains(key), !inactive.contains(key) {
                             loss = loss ?? .inactive(key, temperature)
                         }
                         continue
@@ -217,8 +234,17 @@ public final class SMCHardware {
             }
         }
         let currentFans = try fans()
+        // Group iteration order is unspecified. A concurrent CPU or fan
+        // fault must take precedence over waiting for the GPU to wake.
+        if inactiveGPU != nil {
+            guard !currentFans.isEmpty else { throw SMCError.invalid("FNum") }
+            guard temperatures[.cpu] != nil else { throw SMCError.invalid("CPU") }
+        }
+        // Keep the independently verified CPU history while waiting, so
+        // a probe lost during wake cannot be mistaken for an unused slot.
         liveKeys = nextKeys
         measured = nextMeasured
+        if let inactiveGPU { throw inactiveGPU }
         if let movedSpike {
             Self.sensorLog.notice("Confirmed idle bank after the spike mirrored by TCMz moved from \(movedSpike.from, privacy: .public) to \(movedSpike.to, privacy: .public).")
         } else if let spike = rejectedSpike {

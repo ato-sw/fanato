@@ -4,6 +4,7 @@ import IOKit
 enum SMCError: LocalizedError {
     case unavailable
     case invalid(String)
+    case inactiveGPU(String, Double)
     case readOnly
     case restore
 
@@ -11,6 +12,8 @@ enum SMCError: LocalizedError {
         switch self {
         case .unavailable: "Cannot connect to AppleSMC."
         case .invalid(let key): "Unsupported or unexpected SMC response for \(key)."
+        case let .inactiveGPU(key, value):
+            "GPU sensor \(key) returned \(String(format: "%.1f", value)) °C after resampling. GPU temperature unavailable."
         case .readOnly: "Fan control is unavailable."
         case .restore: "Could not confirm automatic fan control."
         }

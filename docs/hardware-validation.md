@@ -47,7 +47,7 @@ Run the check before and after each interruption, then again several seconds lat
 | Hardware | Evidence so far |
 | --- | --- |
 | M2 Max MacBook Pro, Mac14,6, macOS 27.3 | Both fans returned to Auto on normal quit, force-quit and a paused client in development build 12. Sleep and helper restart still need live checks. See [test notes](hardware-notes.md). |
-| M1 Max MacBook Pro, MacBookPro18,2, macOS 27.2.1 | Build 14 installed and reported temperatures and both stationary fans. Mode 3 prevented initial control. A live transition to active cooling still needs testing. |
+| M1 Max MacBook Pro, MacBookPro18,2, macOS 27.2.1 | Build 15 recognized idle fans but stopped on a zero from `Tg04`. The next diagnostics scan showed 28.7 °C on that channel. Build 16 has simulated coverage for this sequence. The transition to active cooling still needs a live test. |
 | Other Apple silicon Macs with fans | Looking for reports from different chips and from a desktop with a single fan. |
 | Fanless Apple silicon Macs | Zero fans covered in simulation. Looking for a monitoring report. |
 

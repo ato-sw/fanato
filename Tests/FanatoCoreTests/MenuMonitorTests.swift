@@ -322,11 +322,13 @@ import Testing
     defer { prefs.clear() }
     let link = FakeLink()
     var instant = ContinuousClock.now
-    let model = prefs.launch(link, timeout: cause == "timeout" ? .milliseconds(250) : .seconds(5),
-                             now: { instant })
+    // The setup command and the handoff share the same helper timeout.
+    let timeout: Duration = cause == "timeout" ? .seconds(2) : .seconds(5)
+    let model = prefs.launch(link, timeout: timeout, now: { instant })
     model.start()
     try await confirmFanCommand(model, link)
     if cause == "stale" { instant += .seconds(6) }
+    let quitStarted = ContinuousClock.now
     let quit = Task { await model.shouldQuit { cause != "cancel" } }
     await waitUntil { link.stopped != nil }
     switch cause {
@@ -340,6 +342,10 @@ import Testing
     let accepted = await quit.value
     #expect(accepted == (cause != "cancel"))
     #expect(link.invalidated && !model.state.enabled)
+    if cause == "timeout" {
+        #expect(ContinuousClock.now - quitStarted >= timeout)
+        #expect(model.uncertain && !model.stopping)
+    }
     link.stopped?(nil)
     await Task.yield()
     if accepted { model.willTerminate() }
@@ -761,6 +767,164 @@ private func thermalSample(_ gpu: Double) -> Snapshot {
     let entries = try await rows(in: log)
     #expect(entries.prefix(4).map(\.event) == ["enabled", "waiting", "waiting", "start"])
     #expect(entries.filter { $0.event == "waiting" }.allSatisfy { $0.session == nil })
+}
+
+@Test(arguments: ["switch", "relaunch"])
+@MainActor func menuInactiveGPUWaitsForFreshSensorsAndAuto(_ start: String) async throws {
+    let prefs = try RelaunchPreferences()
+    defer { prefs.clear() }
+    if start == "relaunch" { try prefs.arm() }
+    let link = FakeLink()
+    let autoCheck = start == "switch" ? 5 : 4
+    var checks = 0
+    let model = Monitor(demo: true, preferences: prefs.store, demoLink: { link },
+                        waitingForFanWake: { checks += 1; return checks < autoCheck })
+    model.showTemperature = true
+    if start == "switch" {
+        await model.readSample { throw SMCError.inactiveGPU("Tg05", 0) }
+        #expect(!model.state.enabled && !model.waitingForFans)
+        model.start()
+    }
+    for _ in 0..<2 {
+        await model.readSample { throw SMCError.inactiveGPU("Tg05", 0) }
+        #expect(model.waitingForFans && model.state.enabled && !model.resumePending)
+        #expect(model.sample == nil && model.statusTemperature?.text == "—")
+        #expect(model.error == nil && model.notice?.contains("GPU") == true)
+        #expect(model.state.pending == nil && model.state.decision == nil)
+        #expect(link.lost == nil && link.updates == 0 && !prefs.armed)
+    }
+    await model.readSample { thermalSample(67) }
+    #expect(model.waitingForFans && model.blocker == nil && link.lost == nil)
+    try await confirmFanCommand(model, link)
+    #expect(checks == autoCheck)
+    #expect(!model.waitingForFans && link.updates == 1)
+    // Once control begins the same fault requires an immediate handoff.
+    await model.readSample { throw SMCError.inactiveGPU("Tg05", 0) }
+    #expect(model.stopping && !model.state.enabled && link.updates == 1)
+    #expect(checks == autoCheck)
+    link.stopped?(nil)
+    await waitUntil { link.invalidated }
+}
+
+@Test(arguments: [true, false])
+@MainActor func menuInactiveGPUShowsFanFaultWhileMonitoring(manual: Bool) async throws {
+    let log = temporaryCoolingLog()
+    defer { try? FileManager.default.removeItem(at: log.directory) }
+    let link = FakeLink()
+    let model = Monitor(demo: true, coolingLog: log, demoLink: { link }, waitingForFanWake: {
+        if manual { throw FanControlError(1, "was already in manual mode", conflict: true) }
+        throw FanControlError(0, "has unsupported mode F0Md=2")
+    })
+    model.logCoolingData = true
+    await model.readSample { throw SMCError.inactiveGPU("Tg05", 0) }
+    #expect(model.notice?.contains(manual ? "manual mode" : "F0Md=2") == true)
+    #expect(!model.canRequestCooling && !model.state.enabled && link.lost == nil)
+    let entries = try await rows(in: log)
+    #expect(entries.last?.reason == (manual ? "manualMode" : "hardware"))
+}
+
+@Test(arguments: ["quit", "cancel", "timeout", "sleep"])
+@MainActor func menuInactiveGPUCannotOutlivePreflight(_ action: String) async throws {
+    let prefs = try RelaunchPreferences()
+    defer { prefs.clear() }
+    try prefs.arm()
+    let link = FakeLink()
+    let reader = BlockedReader()
+    let model = Monitor(demo: true, readTimeout: .milliseconds(300), preferences: prefs.store,
+                        demoLink: { link }, waitingForFanWake: { _ = await reader.read(); return true })
+    let poll = Task { await model.readSample { throw SMCError.inactiveGPU("Tg05", 0) } }
+    await waitUntil { reader.pending != nil || !model.resumePending }
+    #expect(model.sample == nil && !model.canRequestCooling)
+    switch action {
+    case "quit": model.beginQuit()
+    case "cancel": model.stop()
+    case "sleep": model.suspend()
+    default: await waitUntil { !model.resumePending }
+    }
+    reader.pending?.resume(returning: nil)
+    await poll.value
+    model.beginQuit()
+    model.willTerminate()
+    #expect(!prefs.armed && !model.waitingForFans && link.lost == nil)
+}
+
+@Test(arguments: ["recover", "restart", "manual", "quit"])
+@MainActor func menuAutoBeforeGPURequiresIdleInTheSameRequest(_ action: String) async throws {
+    let prefs = try RelaunchPreferences()
+    defer { prefs.clear() }
+    try prefs.arm()
+    let link = FakeLink()
+    var checks = 0
+    let model = Monitor(demo: true, preferences: prefs.store, demoLink: { link }, waitingForFanWake: {
+        checks += 1
+        if checks == 4 && action == "manual" { throw FanControlError(1, "manual", conflict: true) }
+        return checks == 1
+    })
+    await model.readSample { thermalSample(67) }
+    #expect(model.waitingForFans)
+    for _ in 0..<2 {
+        await model.readSample { throw SMCError.inactiveGPU("Tg05", 0) }
+        #expect(model.waitingForGPU && model.state.enabled && model.sample == nil && model.error == nil)
+        #expect(model.notice?.contains("GPU") == true && link.lost == nil && link.updates == 0)
+    }
+    switch action {
+    case "recover":
+        try await confirmFanCommand(model, link)
+        #expect(!model.waitingForGPU && checks == 4 && link.updates == 1)
+        model.stop()
+        link.stopped?(nil)
+        await waitUntil { link.invalidated }
+    case "quit":
+        model.beginQuit()
+        model.willTerminate()
+        #expect(!prefs.armed && link.lost == nil)
+    default:
+        if action == "restart" {
+            model.stop()
+            #expect(!model.canRequestCooling)
+            await model.readSample { thermalSample(67) }
+            model.start()
+        }
+        await model.readSample { throw SMCError.inactiveGPU("Tg05", 0) }
+        #expect(!model.state.enabled && model.error != nil && link.lost == nil)
+        if action == "manual" { #expect(model.error?.contains(Monitor.manualAdvice) == true) }
+    }
+}
+
+@Test(arguments: ["manual", "unsupported", "unknown", "missing", "settings", "quit"])
+@MainActor func menuInactiveGPUCannotMaskFaultsOrArmRelaunch(_ cause: String) async throws {
+    struct UnrelatedError: LocalizedError {
+        var errorDescription: String? { SMCError.inactiveGPU("Tg05", 0).localizedDescription }
+    }
+    let prefs = try RelaunchPreferences()
+    defer { prefs.clear() }
+    try prefs.arm()
+    let link = FakeLink()
+    var checks = 0
+    let model = Monitor(demo: true, preferences: prefs.store, demoLink: { link }, waitingForFanWake: {
+        checks += 1
+        if checks == 1 { return true }
+        if cause == "manual" { throw FanControlError(1, "manual", conflict: true) }
+        if cause == "unsupported" { throw FanControlError(0, "has unsupported mode F0Md=2") }
+        return true
+    })
+    await model.readSample { throw SMCError.inactiveGPU("Tg05", 0) }
+    #expect(model.waitingForFans)
+    if cause != "quit" {
+        if cause == "settings" { model.settings = Settings(sensor: .cpu, target: 100) }
+        await model.readSample {
+            if cause == "unknown" { throw UnrelatedError() }
+            if cause == "missing" { return Snapshot(temperatures: [.cpu: 55], fans: thermalSample(60).fans) }
+            throw SMCError.inactiveGPU("Tg05", 0)
+        }
+        #expect(!model.state.enabled && !model.waitingForFans && model.error != nil)
+        if cause == "manual" { #expect(model.error?.contains(Monitor.manualAdvice) == true) }
+        if cause == "unsupported" { #expect(model.error?.contains("F0Md=2") == true) }
+        await model.readSample { thermalSample(67) }
+    }
+    model.beginQuit()
+    model.willTerminate()
+    #expect(!prefs.armed && link.lost == nil && link.updates == 0)
 }
 
 @Test(arguments: ["off", "sleep", "sensor", "manual", "unsupported", "superseded"])

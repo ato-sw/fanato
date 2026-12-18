@@ -220,7 +220,8 @@ private extension DiagnosticTransport {
             let value: SMCValue?
             do {
                 value = try diagnosticRead(key)
-                if value == nil && !scan.temperatures.contains(key) && (profile == .generic || groups[key] == nil) { continue }
+                if value == nil && !scan.temperatures.contains(key),
+                   groups[key].map(profile.requiresAllKeys) != true { continue }
             } catch {
                 value = nil
             }

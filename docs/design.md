@@ -28,7 +28,11 @@ Mode 3 never counts as proof that a running Fanato session returned control to m
 
 On Mac14,6 the firmware exposes several strongly correlated readings per area. Fanato selects the channel that matched the firmware's `ftP*`, `ftE*` or `ftG*` index on this machine. The performance probes form two banks of eight, alongside an efficiency probe. Average the eight primary values in each active performance bank, then average those bank means and the efficiency reading with equal weight. This estimates the contribution of the three four-core groups. The GPU uses the mean of eight primary probes. Companion readings, auxiliary CPU probes and the CPU peak channel `TCMz` can raise the peak without changing the average.
 
-These labels describe observed channels. The firmware index does not establish a one-to-one mapping to individual cores. See [iSMC's sensor research](https://github.com/dkorunic/iSMC/blob/master/CLAUDE.md) and our [hardware observations](hardware-notes.md#m2-max-sensor-selection). Only the verified model identifier selects this layout. Other models use the arithmetic mean of live keys from the generic candidate list for each group.
+These labels describe observed channels. The firmware index does not establish a one-to-one mapping to individual cores. See [iSMC's sensor research](https://github.com/dkorunic/iSMC/blob/master/CLAUDE.md) and our [hardware observations](hardware-notes.md#m2-max-sensor-selection).
+
+On MacBookPro18,2, the GPU exposes four pairs. Each pair contributes one reading to the average (`Tg05`, `Tg0D`, `Tg0L`, `Tg0T`). All eight channels contribute valid peaks. In one idle scan each primary read 9.2 °C above its companion. The [published M1 Max readings](https://github.com/exelban/stats/issues/700) show the same pattern. This model still uses generic CPU discovery. Other models use the arithmetic mean of live keys from the generic candidate list for each group.
+
+If a companion reads zero, Fanato resamples the GPU and can continue with four valid primaries. If a primary reads zero or only the observed offset alongside a zero companion, the GPU average is unavailable. Fanato can keep a startup request pending while the fans report idle. If the fans reach Auto first, the same request can wait for the GPU. The app repeats both checks before connecting to the helper. Quitting with an unresolved GPU fault clears the request. Loss of a primary during control triggers a handoff. Protocol 6 ensures the app and helper agree on this policy.
 
 ## How a reading becomes an RPM
 

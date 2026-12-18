@@ -82,8 +82,9 @@ public struct Settings: Codable, Sendable, Equatable {
 
 /// Nested settings ensure older helpers reject this request before taking control.
 public struct CoolingRequest: Codable, Sendable, Equatable {
-    // Version 4 helpers use a different response to secondary peaks.
-    public static let currentVersion = 5
+    // Version 5 helpers use the generic GPU average on the M1 Max.
+    // Require the app and helper to agree on the sensor policy before control.
+    public static let currentVersion = 6
     public let version: Int
     public let settings: Settings
 

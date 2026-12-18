@@ -17,7 +17,9 @@ private actor Reader {
         do {
             return try source().snapshot()
         } catch {
-            hardware = nil
+            // Keep learned probes through an idle GPU poll. Rediscovery
+            // could otherwise drop a previously measured sensor.
+            if !SMCHardware.canWaitForGPU(error) { hardware = nil }
             throw error
         }
     }
@@ -83,7 +85,17 @@ extension NSXPCConnection: HelperLink {
     private(set) var sample: Snapshot?
     private(set) var state = MenuState()
     private(set) var blocker: String?
+    private var idleWithInactiveGPU = false
+    var canRequestCooling: Bool {
+        (sample != nil && blocker == nil) || idleWithInactiveGPU
+    }
     var notice: String? {
+        if waitingForGPU {
+            return "All fans report Auto. macOS controls cooling until GPU readings return and Fanato confirms Auto again."
+        }
+        if waitingForFans && idleWithInactiveGPU {
+            return "GPU temperature unavailable. macOS controls cooling until the GPU reports a valid temperature and all fans report Auto."
+        }
         if let blocker { return error?.contains(blocker) == true ? nil : blocker }
         if waitingForFans {
             return "macOS controls cooling until all fans report Auto. They may stay idle even above your target."
@@ -108,7 +120,10 @@ extension NSXPCConnection: HelperLink {
     private let waitingForFanWake: @MainActor () async throws -> Bool
     // A switch-off and restart can occur within one read, before a session exists.
     private var startRequest: UUID?
-    private(set) var waitingForFans = false
+    private enum PreflightWait { case fans, gpu }
+    private var preflightWait: PreflightWait?
+    var waitingForFans: Bool { preflightWait == .fans }
+    var waitingForGPU: Bool { preflightWait == .gpu }
     private let demoLink: (@MainActor () -> HelperLink)?
     private let helperTimeout: Duration
     private let readTimeout: Duration
@@ -217,13 +232,14 @@ extension NSXPCConnection: HelperLink {
     // Keep context before and after control. Capture faults and recoveries
     // immediately, without duplicating repeated readings or decision records.
     private func recordMonitoring(reason: CoolingLogEntry.Reason?) {
-        guard logCoolingData, session == nil, !state.enabled || waitingForFans else { return }
+        guard logCoolingData, session == nil, !state.enabled || preflightWait != nil else { return }
         let time = now()
         if let lastMonitorLog, lastMonitorLog.reason == reason,
            time - lastMonitorLog.time < .seconds(10) { return }
         lastMonitorLog = (time, reason)
-        let event: CoolingLogEntry.Event = waitingForFans ? .waiting : .monitor
-        record(reason == nil ? event : .failure, reason: reason)
+        let waiting = preflightWait != nil && (reason == nil || reason == .sensor)
+        let event: CoolingLogEntry.Event = waiting ? .waiting : (reason == nil ? .monitor : .failure)
+        record(event, reason: reason)
     }
 
     private static func requirement(_ id: String) -> String {
@@ -268,18 +284,28 @@ extension NSXPCConnection: HelperLink {
             expire(token)
         }
         let reading: Snapshot?
-        var readFailure: (message: String, logReason: String)?
+        var readFailure: (any Error)?
         do {
             reading = try await load()
         } catch {
             reading = nil
-            readFailure = (error.localizedDescription, Self.sensorLogReason(error))
+            readFailure = error
         }
-        // Both reads share a deadline. Only a fresh, valid sample can be
-        // paired with an Auto check, and only before the first command.
+        guard generation == token else { return }
+        // Both reads share a deadline. Also check an inactive GPU while
+        // monitoring so the switch can request a fresh preflight at idle.
+        let inactiveGPU = readFailure.map(SMCHardware.canWaitForGPU) ?? false
         var wake: Result<Bool, Error>?
-        if generation == token, request != nil, request == startRequest,
-           MenuState.blocker(reading, hot: false) == nil {
+        if request == startRequest, session == nil,
+           (request != nil && MenuState.blocker(reading, hot: false) == nil) ||
+           (inactiveGPU && (!demo || demoLink != nil)) {
+            if inactiveGPU {
+                // A mode read may stall. Invalidate the display and clean
+                // relaunch eligibility as soon as the poll fails.
+                sample = nil
+                blocker = readFailure?.localizedDescription
+                idleWithInactiveGPU = false
+            }
             do { wake = .success(try await waitingForFanWake()) }
             catch { wake = .failure(error) }
         }
@@ -294,20 +320,32 @@ extension NSXPCConnection: HelperLink {
         sample = reading
         let thermal = ProcessInfo.processInfo.thermalState
         let hot = !demo && (thermal == .serious || thermal == .critical)
-        blocker = readFailure?.message ?? MenuState.blocker(reading, hot: hot)
+        let pressure = hot && (reading != nil || inactiveGPU)
+        blocker = hot && inactiveGPU ? Session.pressureMessage :
+            readFailure?.localizedDescription ?? MenuState.blocker(reading, hot: hot)
+        idleWithInactiveGPU = inactiveGPU && !hot && !uncertain && (try? wake?.get()) == true
         if signed { status = service.status }
         if resumePending {
             relaunch = .restoring
             state.start()
         }
-        let fault: CoolingLogEntry.Reason? = blocker == nil ? nil : (hot && reading != nil ? .thermalPressure : .sensor)
+        let fault: CoolingLogEntry.Reason? = blocker == nil ? nil : (pressure ? .thermalPressure : .sensor)
         guard state.enabled else {
+            if inactiveGPU, !hot, case .failure(let error) = wake {
+                blocker = error.localizedDescription
+                recordMonitoring(reason: SMCHardware.conflictingFan(error) == nil ? .hardware : .manualMode)
+                return
+            }
             recordMonitoring(reason: fault)
             return
         }
-        guard blocker == nil, demo || status == .enabled, reading != nil else {
-            stop(blocker ?? "The cooling helper is no longer enabled.", reason: fault ?? .helperUnavailable,
-                 logReason: readFailure?.logReason)
+        let checkIdle = inactiveGPU && startRequest != nil && session == nil && !hot
+        guard (blocker == nil && reading != nil) || checkIdle else {
+            stop(blocker, reason: fault ?? .sensor, logReason: pressure ? nil : readFailure.map(Self.sensorLogReason))
+            return
+        }
+        guard demo || status == .enabled else {
+            stop("The cooling helper is no longer enabled.", reason: .helperUnavailable)
             return
         }
         guard !stopping, session == readingSession else { return }
@@ -334,6 +372,7 @@ extension NSXPCConnection: HelperLink {
         guard generation == token else { return }
         generation = nil
         sample = nil
+        idleWithInactiveGPU = false
         blocker = "Sensor readings timed out."
         recordMonitoring(reason: .readTimeout)
         stop(blocker, reason: .readTimeout)
@@ -344,7 +383,7 @@ extension NSXPCConnection: HelperLink {
     func beginQuit() {
         guard !quitting else { return }
         quitting = true
-        if resumePending || (waitingForFans && !uncertain) {
+        if blocker == nil && (resumePending || (waitingForFans && !uncertain)) {
             // A pending relaunch or confirmed idle wait has no fans to release.
             relaunch = .cleanExit
         } else if state.enabled, !uncertain, session != nil, let heartbeat, now() - heartbeat < .seconds(6),
@@ -388,6 +427,7 @@ extension NSXPCConnection: HelperLink {
         freshness = nil
         poll?.cancel()
         poll = nil
+        idleWithInactiveGPU = false
         if !demo { sample = nil }
     }
 
@@ -405,7 +445,7 @@ extension NSXPCConnection: HelperLink {
 
     func start() {
         guard !quitting, !stopping, !state.enabled, !resumePending else { return }
-        guard demo || (signed && service.status == .enabled), sample != nil, blocker == nil else {
+        guard demo || (signed && service.status == .enabled), canRequestCooling else {
             clearSavedRelaunch()
             return
         }
@@ -429,7 +469,7 @@ extension NSXPCConnection: HelperLink {
             return
         }
         switch wake {
-        case .success(false):
+        case .success(false) where blocker == nil && sample != nil:
             if let demoLink {
                 connect(demoLink())
             } else {
@@ -450,16 +490,19 @@ extension NSXPCConnection: HelperLink {
             } else {
                 stop(error.localizedDescription, reason: .hardware, logReason: "Fan mode check failed.")
             }
-        case .success(true):
-            if !waitingForFans { lastMonitorLog = nil }
-            waitingForFans = true
-            recordMonitoring(reason: nil)
+        case .success(false) where preflightWait == nil:
+            // Only this request's confirmed idle wait may outlast fan wake.
+            stop(blocker.map { $0 + " Turn adaptive cooling on again when readings return." }, reason: .sensor)
+        case .success(let idle):
+            if preflightWait == nil { lastMonitorLog = nil }
+            preflightWait = idle ? .fans : .gpu
+            recordMonitoring(reason: blocker == nil ? nil : .sensor)
         }
     }
 
     func connect(_ link: HelperLink) {
         startRequest = nil
-        waitingForFans = false
+        preflightWait = nil
         let id = UUID()
         session = id
         preflightToken = nil
@@ -553,8 +596,8 @@ extension NSXPCConnection: HelperLink {
     // helper errors to the system log.
     func stop(_ message: String? = nil, reason: CoolingLogEntry.Reason = .user, logReason: String? = nil) {
         startRequest = nil
-        if waitingForFans { lastMonitorLog = nil }
-        waitingForFans = false
+        if preflightWait != nil { lastMonitorLog = nil }
+        preflightWait = nil
         if reason != .quit {
             if state.enabled || reason == .user || resumePending { clearSavedRelaunch() }
             relaunch = .none

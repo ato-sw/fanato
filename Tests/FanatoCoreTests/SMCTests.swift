@@ -69,6 +69,15 @@ private final class FakeSMC: SMCTransport {
         SMCHardware(transport: self, recovering: [], wait: advance) { self.journal.append($0) }
     }
 
+    func m1Hardware() -> SMCHardware {
+        // MacBookPro18,2 diagnostics, in probe order.
+        for (key, value) in ["Tg04": Float(28.7), "Tg05": 37.9, "Tg0C": 28.6, "Tg0D": 37.8,
+                             "Tg0K": 30.5, "Tg0L": 39.7, "Tg0S": 29.9, "Tg0T": 39.1] {
+            keys[key] = .float(value)
+        }
+        return SMCHardware(transport: self, recovering: [], profile: .m1Max, wait: advance) { self.journal.append($0) }
+    }
+
     func awakeM2Max() {
         for key in SensorProfile.m2Max.keys.values.joined() { keys[key] = .float(50) }
     }
@@ -94,6 +103,136 @@ private final class FakeSMC: SMCTransport {
 }
 
 struct SMCTests {
+    @Test func m1PairedGPUResamplesZeroAndKeepsWatchingForHeat() throws {
+        #expect(SensorProfile.profile(for: "MacBookPro18,2") == .m1Max)
+        #expect(SensorProfile.profile(for: "MacBookPro18,1") == .generic)
+        let fake = FakeSMC()
+        let hardware = fake.m1Hardware()
+        fake.keys["F1md"] = nil
+        for id in 0...1 {
+            fake.keys["F\(id)Md"] = .byte(3)
+            fake.keys["F\(id)Tg"] = .float(0)
+        }
+        for _ in 0..<2 {
+            let sample = try hardware.snapshot()
+            #expect(sample.temperatures[.cpu] == 52.5)
+            #expect(sample.primaryReadings?[.cpu]?.count == 2)
+            #expect(abs(try #require(sample.temperatures[.gpu]) - 38.625) < 0.001)
+            #expect(sample.hottestKeys[.gpu] == "Tg0L")
+        }
+        fake.keys["Tg04"] = .float(0)
+        let idle = try hardware.snapshot()
+        #expect(fake.ticks == 1)
+        #expect(idle.primaryReadings?[.gpu]?.count == 4)
+        #expect(abs(try #require(idle.temperatures[.gpu]) - 38.625) < 0.001)
+        #expect(try hardware.waitingForFanWake())
+        fake.keys["Tg04"] = .float(97)
+        let awake = try hardware.snapshot()
+        #expect(awake.temperatures == idle.temperatures)
+        #expect(awake.peaks[.gpu] == 97 && awake.hottestKeys[.gpu] == "Tg04")
+        #expect(fake.writes.isEmpty)
+    }
+
+    @Test func m1ColdStartRetryPreservesPrimaryAndSecondaryPeaks() throws {
+        let fake = FakeSMC()
+        let hardware = fake.m1Hardware()
+        fake.keys["Tg04"] = .float(0)
+        fake.keys["Tg0K"] = .float(97)
+        fake.keys["Tg0T"] = .float(93)
+        fake.afterRead = { key in
+            if key == "Tg0T" {
+                fake.keys["Tg04"] = .float(32)
+                fake.keys["Tg0K"] = .float(31)
+                fake.keys["Tg0T"] = .float(39.1)
+                fake.afterRead = nil
+            }
+        }
+        let sample = try hardware.snapshot()
+        #expect(fake.ticks == 1)
+        #expect(abs(try #require(sample.temperatures[.gpu]) - 38.625) < 0.001)
+        #expect(sample.peaks[.gpu] == 97 && sample.hottestKeys[.gpu] == "Tg0K")
+        #expect(sample.primaryReadings?[.gpu]?.peak == 93)
+        #expect(sample.primaryReadings?[.gpu]?.hottestKey == "Tg0T")
+    }
+
+    @Test(arguments: ["Tg05", "Tg0D", "Tg0L", "Tg0T"])
+    func m1PrimaryZeroRequiresFreshGPUReadings(_ key: String) throws {
+        let fake = FakeSMC()
+        let hardware = fake.m1Hardware()
+        fake.keys[key] = .float(0)
+        let error = try #require(throws: SMCError.self) { try hardware.snapshot() }
+        #expect(SMCHardware.canWaitForGPU(error))
+        #expect(SMCHardware.sensorLogReason(error)?.contains(key) == true)
+        #expect(fake.ticks == 1)
+        fake.keys[key] = .float(61)
+        #expect(try hardware.snapshot().peaks[.gpu] == 61)
+        #expect(fake.writes.isEmpty)
+    }
+
+    @Test(arguments: ["offset", "low", "forty", "missing", "malformed", "high", "cpu", "fan", "no fans", "no cpu"])
+    func m1InactiveGPUCannotMaskOtherFaults(_ fault: String) throws {
+        let fake = FakeSMC()
+        let hardware = fake.m1Hardware()
+        if fault != "no cpu" { _ = try hardware.snapshot() }
+        fake.keys["Tg04"] = .float(0)
+        fake.keys["Tg05"] = .float(9.2)
+        switch fault {
+        case "offset": fake.keys["Tg0D"] = .float(9.2) // no accompanying zero
+        case "low": fake.keys["Tg05"] = .float(9.1)
+        case "forty": fake.keys["Tg0S"] = .float(40)
+        case "missing": fake.keys["Tg0S"] = nil
+        case "malformed": fake.keys["Tg0S"] = .byte(0)
+        case "high": fake.keys["Tg0S"] = .float(126)
+        case "cpu": fake.keys["Tp01"] = .float(0)
+        case "fan": fake.keys["F1Ac"] = nil
+        case "no fans": fake.keys["FNum"] = .byte(0)
+        default:
+            fake.keys["Tp01"] = nil
+            fake.keys["Te05"] = nil
+        }
+        let error = try #require(throws: (any Error).self) { try hardware.snapshot() }
+        #expect(!SMCHardware.canWaitForGPU(error))
+        #expect(fake.writes.isEmpty)
+    }
+
+    @Test(arguments: [Float(0), 9.17, 9.2, 9.24])
+    func m1InactiveGPUAtStartupPreservesCPUHistory(_ offset: Float) throws {
+        let fake = FakeSMC()
+        let hardware = fake.m1Hardware()
+        for key in ["Tg04", "Tg0C", "Tg0K", "Tg0S"] { fake.keys[key] = .float(0) }
+        for key in ["Tg05", "Tg0D", "Tg0L", "Tg0T"] { fake.keys[key] = .float(offset) }
+        let idle = try #require(throws: SMCError.self) { try hardware.snapshot() }
+        #expect(SMCHardware.canWaitForGPU(idle))
+        fake.keys["Tp01"] = .float(260.6)
+        let spike = try #require(throws: (any Error).self) { try hardware.snapshot() }
+        #expect(!SMCHardware.canWaitForGPU(spike))
+        #expect(spike.localizedDescription.contains("Tp01"))
+        for key in ["Tg05", "Tg0D", "Tg0L", "Tg0T"] { fake.keys[key] = .float(52) }
+        fake.keys["Tp01"] = .float(0)
+        let fault = try #require(throws: (any Error).self) { try hardware.snapshot() }
+        #expect(!SMCHardware.canWaitForGPU(fault))
+        #expect(fault.localizedDescription.contains("Tp01"))
+    }
+
+    @Test func m1GPUOffsetStopsActiveSessionAndReleasesFans() throws {
+        let fake = FakeSMC()
+        let hardware = fake.m1Hardware()
+        var time = 0.0
+        let session = Session(open: { hardware }, now: { time }, safe: { true })
+        let client = session.connect()
+        let request = try JSONEncoder().encode(CoolingRequest(settings: Settings(sensor: .cpu, target: 70)))
+        #expect(session.update(client, request).decision != nil)
+        fake.keys["Tg04"] = .float(0)
+        fake.keys["Tg05"] = .float(9.2)
+        time += 2
+        #expect(session.update(client, request).error?.contains("Tg05") == true)
+        #expect(fake.journal.last == [])
+        #expect(fake.keys["F0Md"] == .byte(0))
+        #expect(fake.keys["F1md"] == .byte(0))
+        let error = try #require(throws: SMCError.self) { try hardware.snapshot() }
+        #expect(SMCHardware.canWaitForGPU(error))
+    }
+
     @Test func cachedTemperatureHandlesOnlyExplicitMissingResponseAsAbsence() throws {
         func present(_ result: UInt8, status: UInt8 = 0, allowMissing: Bool = true) throws -> Bool {
             try AppleSMC.isPresent(result: result, status: status, key: "Tp00", acceptsMissing: allowMissing)
@@ -1077,7 +1216,7 @@ struct SMCTests {
         }
     }
 
-    @Test(arguments: [SensorProfile.generic, .m2Max])
+    @Test(arguments: [SensorProfile.generic, .m1Max, .m2Max])
     func preflightWaitsUntilEveryFanIsAutomatic(_ profile: SensorProfile) throws {
         let fake = FakeSMC()
         fake.keys["F1md"] = nil

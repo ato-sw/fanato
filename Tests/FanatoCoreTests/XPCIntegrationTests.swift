@@ -54,6 +54,10 @@ final class XPCIntegrationTests: XCTestCase {
         try roundTrip(version: 4)
     }
 
+    func testLegacyGenericGPUProfileRejected() throws {
+        try roundTrip(version: 5)
+    }
+
     private func roundTrip(ending: Ending = .stop, version: Int? = CoolingRequest.currentVersion) throws {
         let hardware = FakeHardware()
         let disconnected = ending == .disconnect ? expectation(description: "service observed disconnect") : nil

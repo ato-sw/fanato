@@ -61,16 +61,16 @@ struct Panel: View {
                         Text(owner).font(.callout).foregroundStyle(.secondary)
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }.toggleStyle(.switch).tint(coral)
-                    .help("Quitting returns fan control to macOS. Leave this on to resume cooling next launch, or turn it off before quitting.")
+                    .help("Quitting returns fan control to macOS. Leave this on to resume after a clean quit. Cooling won’t resume if GPU readings are unavailable when you quit.")
                     .disabled(!model.state.enabled && !model.resumePending && ((!model.demo && (!model.signed || model.status != .enabled)) ||
-                              model.sample == nil || model.blocker != nil || model.stopping))
+                              !model.canRequestCooling || model.stopping))
                 if let error = model.error {
                     Text(error).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
                 }
                 if let message = model.notice {
                     Text(message).font(.callout).fixedSize(horizontal: false, vertical: true)
                 }
-                if !model.demo && model.blocker == nil {
+                if !model.demo && model.canRequestCooling {
                     if !model.signed {
                         Text("Monitoring only. Cooling requires an Ato-signed build.")
                             .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -94,6 +94,7 @@ struct Panel: View {
         if model.stopping { return "Returning control to macOS…" }
         if model.uncertain { return "Fan control unconfirmed" }
         if model.resumePending { return "Checking sensors…" }
+        if model.waitingForGPU { return "Waiting for GPU" }
         if model.waitingForFans { return "Waiting for fans" }
         if model.state.enabled { return model.state.decision == nil ? "Starting…" : "Fanato controls the fans" }
         return "Monitoring only"

@@ -24,7 +24,9 @@ Adaptive cooling needs one or two controllable fans and readings from both CPU a
 4. Set **Target** to your preferred temperature and **Full speed** to the point where you want maximum cooling. Start with 70 °C and 90 °C.
 5. Turn on **Adaptive cooling**.
 
-**Waiting for fans** means at least one fan is idle. Leave the switch on. Fanato can take over when all fans report Auto. Until then, macOS decides when to start them, even above your target.
+**Waiting for fans** means at least one fan is idle. Leave the switch on. Fanato can take over when all fans report Auto and both temperature readings are available. Until then, macOS decides when to start the fans, even above your target.
+
+**Waiting for GPU** means the fans are ready and Fanato is waiting for a valid GPU temperature. macOS still controls cooling. If you quit during this wait, turn adaptive cooling on again the next time you open Fanato.
 
 Switch off cooling or quit Fanato to return control to macOS. After a clean quit with cooling on, Fanato can resume when you reopen it. After sleep or a sensor error, turn cooling back on manually.
 
