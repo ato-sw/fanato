@@ -25,9 +25,10 @@ struct CoolingLogTests {
         let fans = [Fan(id: 0, rpm: 1900, minimum: 1350, maximum: 5349)]
         let menu = Snapshot(temperatures: [.cpu: 70, .gpu: 55], fans: fans,
                             hottestKeys: [.cpu: "Tp0A"], peaks: [.cpu: 86, .gpu: 63])
-        let sample = Snapshot(temperatures: [.cpu: 71, .gpu: 56], fans: fans,
-                              hottestKeys: [.cpu: "Tp1K"], peaks: [.cpu: 91, .gpu: 64])
+        let sample = Snapshot(temperatures: [.cpu: 71, .gpu: 86], fans: fans,
+                              hottestKeys: [.cpu: "Tp1K"], peaks: [.cpu: 91, .gpu: 86])
         var controller = Controller()
+        _ = try controller.step(snapshot: sample, settings: settings, now: 10)
         let result = try controller.step(snapshot: sample, settings: settings, now: 12)
         log.record(.init(.start, session: session, settings: settings))
         log.record(.init(.decision, session: session, settings: settings, sample: menu,
@@ -59,7 +60,11 @@ struct CoolingLogTests {
         let decision = try #require(row["decision"] as? [String: Any])
         let trace = try #require(decision["trace"] as? [String: Any])
         #expect(trace["cpuPeak"] as? Double == 91)
-        #expect(decision["rpms"] as? [Int] == [5349])
+        #expect(trace["gpuMean"] as? Double == 86)
+        #expect(trace["averageFloor"] as? Double == 0.5)
+        let fan = try #require((trace["fans"] as? [[String: Any]])?.first)
+        #expect(fan["reasons"] as? [String] == ["averageRamp"])
+        #expect(decision["rpms"] as? [Double] == [3349.5])
         for (url, mode) in [(directory, 0o700), (file, 0o600)] {
             let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
             #expect(attributes[.posixPermissions] as? Int == mode)

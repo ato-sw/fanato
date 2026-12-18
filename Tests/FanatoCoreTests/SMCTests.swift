@@ -277,7 +277,7 @@ struct SMCTests {
         #expect(trace.gpuPrimaryPeak == 62 && trace.gpuPrimaryCount == 8)
         #expect(trace.gpuPrimaryHottestKey == "Tg0X")
         #expect(trace.cpuPeak == 96 && trace.gpuPeak == 73)
-        #expect(trace.fans.allSatisfy { $0.reasons == [.fullPeak] })
+        #expect(trace.fans.allSatisfy { $0.requestedRPM < 5000 })
         fake.keys["TCMz"] = .float(99)
         #expect(try hardware.snapshot().hottestKeys[.cpu] == "TCMz")
         #expect(fake.writes.isEmpty)
@@ -819,7 +819,7 @@ struct SMCTests {
         #expect(fake.journal.last == [])
     }
 
-    @Test func activeSessionIncreasesToMaximumAtPeakUntilStopped() throws {
+    @Test func activeSessionIncreasesToMaximumAtOtherGroupAverageUntilStopped() throws {
         let fake = FakeSMC()
         let hardware = fake.hardware()
         #expect(try hardware.snapshot().hottestKeys == [.cpu: "Te05", .gpu: "Tg05"])
@@ -830,7 +830,15 @@ struct SMCTests {
         #expect(session.update(client, request).decision != nil)
         fake.keys["Tp01"] = .float(90.5)
         time += 2
+        let spike = try #require(session.update(client, request).decision)
+        #expect(spike.trace?.cpuPeak == 90.5)
+        #expect(spike.trace?.cpuMean == 72.75)
+        #expect(spike.rpms.allSatisfy { $0 < 5000 })
+        fake.keys["Te05"] = .float(89.5)
+        time += 2
         let reply = session.update(client, request)
+        #expect(reply.decision?.trace?.cpuMean == 90)
+        #expect(reply.decision?.trace?.fans.allSatisfy { $0.reasons == [.fullAverage] } == true)
         #expect(reply.decision?.rpms == [5000, 5000])
         #expect(reply.error == nil)
         #expect(fake.keys["F0Tg"] == .float(5000))

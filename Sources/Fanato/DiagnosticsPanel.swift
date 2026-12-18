@@ -90,12 +90,12 @@ extension TemperatureReading {
     fileprivate var degrees: String { celsius.map { String(format: "%.1f °C", $0) } ?? "—" }
     fileprivate var groupName: String { group?.rawValue.uppercased() ?? "Other" }
 
-    func highPeak(_ threshold: Double) -> Bool {
-        protective && (celsius ?? 0) >= threshold
+    var highPeak: Bool {
+        protective && (celsius ?? 0) >= Controller.peakOverride
     }
 
-    func report(fullSpeed: Double) -> String {
-        let parts = [category, name, key, type, degrees, status, highPeak(fullSpeed) ? "Threshold reached" : nil]
+    var report: String {
+        let parts = [category, name, key, type, degrees, status, highPeak ? "Threshold reached" : nil]
         return parts.compactMap { $0?.trimmingCharacters(in: .whitespaces) }.joined(separator: " · ")
     }
 }
@@ -222,7 +222,10 @@ struct DiagnosticsPanel: View {
         let settings = model.settings
         let group = settings.sensor.rawValue.uppercased()
         let cpu = data.profile == .m2Max ? "Active CPU banks count equally. " : ""
-        return "\(cpu)\(group) target \(Int(settings.target)) °C. Primary or repeated peaks trigger full speed at \(Int(settings.fullSpeed)) °C. This scan refreshes separately."
+        return "\(cpu)\(group) target \(Int(settings.target)) °C. "
+            + "Full speed when either average reaches \(Int(settings.fullSpeed)) °C "
+            + "or a monitored probe reaches \(Int(Controller.peakOverride)) °C. "
+            + "Sustained peaks above \(Int(Controller.peakRampStart)) °C can add cooling. This scan refreshes separately."
     }
 
     @ViewBuilder private func readings(_ data: Diagnostics) -> some View {
@@ -234,13 +237,14 @@ struct DiagnosticsPanel: View {
                     Text("\(sensor.rawValue.uppercased()) average").bold()
                     Text(data.averageLabel(sensor))
                         .font(.system(size: 17, weight: .semibold, design: .rounded)).monospacedDigit()
+                        .foregroundStyle((data.average(sensor) ?? 0) >= model.settings.fullSpeed ? Color.red : .primary)
                     HStack(spacing: 4) {
                         Text("Peak")
                         Text(peak?.key ?? "—").monospaced()
                         Spacer()
                         Text(peak?.degrees ?? "—").monospacedDigit()
                     }
-                    .foregroundStyle(peak?.highPeak(model.settings.fullSpeed) == true ? Color.red : .secondary)
+                    .foregroundStyle(peak?.highPeak == true ? Color.red : .secondary)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(9).background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 9))
@@ -277,7 +281,6 @@ struct DiagnosticsPanel: View {
             .foregroundStyle(.secondary).padding(.top, 5)
             Divider()
             ForEach(section.rows, id: \.key) { reading in
-                let high = reading.highPeak(model.settings.fullSpeed)
                 HStack {
                     VStack(alignment: .leading, spacing: 1) {
                         if let name = reading.name { Text(name).fontWeight(.medium) }
@@ -293,7 +296,7 @@ struct DiagnosticsPanel: View {
                         .foregroundStyle(reading.included ? .primary : .secondary)
                         .frame(width: 92, alignment: .trailing)
                     Text(reading.degrees).monospacedDigit().fontWeight(.medium)
-                        .foregroundStyle(high ? Color.red : .primary)
+                        .foregroundStyle(reading.highPeak ? Color.red : .primary)
                         .frame(width: 60, alignment: .trailing)
                 }.accessibilityElement(children: .combine)
             }
@@ -308,7 +311,7 @@ struct DiagnosticsPanel: View {
             for group in Sensor.allCases { lines.append(data.groupReport(group)) }
             for fan in data.fans { lines.append("Fan \(fan.id + 1) · \(fan.modeLabel) · \(fan.speeds)") }
             for section in data.sections(matching: "") {
-                for row in section.rows { lines.append(row.report(fullSpeed: model.settings.fullSpeed)) }
+                for row in section.rows { lines.append(row.report) }
             }
         }
         return lines.joined(separator: "\n")

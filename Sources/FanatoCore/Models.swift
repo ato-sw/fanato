@@ -55,6 +55,7 @@ public struct Settings: Codable, Sendable, Equatable {
 
     public var sensor: Sensor
     public private(set) var target: Double
+    /// Either group's raw average triggers full cooling at this temperature.
     public private(set) var fullSpeed: Double
 
     public init(sensor: Sensor, target: Double, fullSpeed: Double? = nil) {
@@ -82,9 +83,9 @@ public struct Settings: Codable, Sendable, Equatable {
 
 /// Nested settings ensure older helpers reject this request before taking control.
 public struct CoolingRequest: Codable, Sendable, Equatable {
-    // Version 5 helpers use the generic GPU average on the M1 Max.
-    // Require the app and helper to agree on the sensor policy before control.
-    public static let currentVersion = 6
+    // Version 6 helpers apply fullSpeed to individual peaks. Require both
+    // sides to agree on the average threshold before taking control.
+    public static let currentVersion = 7
     public let version: Int
     public let settings: Settings
 
@@ -95,10 +96,11 @@ public struct CoolingRequest: Codable, Sendable, Equatable {
 }
 
 /// One helper poll. Temperatures and trend lead are in °C. Demand, correction
-/// and peak floor are fractions of each fan's usable speed range.
+/// and cooling floors are fractions of each fan's usable speed range.
 public struct CoolingTrace: Codable, Sendable, Equatable {
     public enum Reason: String, Codable, Sendable {
-        case fullPeak, secondaryPeak, peakRamp, takeoverHold
+        case fullAverage, fullPeak, averageRamp, peakRamp, takeoverHold
+        case secondaryPeak // Legacy traces from the version 6 helper.
         case minimum, nearTarget, aboveTarget, rising, sustained, riseLimited, fallLimited
         case unknown
 
@@ -141,6 +143,8 @@ public struct CoolingTrace: Codable, Sendable, Equatable {
     public let sustainedPeak: Double
     public let peakFloor: Double
     public let fans: [FanTrace]
+    /// Other group's average demand. Absent in older traces.
+    public var averageFloor: Double? = nil
 }
 
 public struct Decision: Codable, Sendable, Equatable {

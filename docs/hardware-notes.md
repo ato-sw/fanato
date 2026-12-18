@@ -8,7 +8,7 @@ These measurements are from development builds on Mac14,6. See the [hardware tes
 | --- | --- | --- |
 | M2 Max Mac14,6, macOS 27.3 (26C62) | Initial probe saw 30 candidate CPU keys, four GPU keys and two fans. Reported limits were 1350–5349 and 1522–5777 RPM. | An early helper left one fan in manual mode. Automatic mode was restored externally. |
 
-During builds on Mac14,6, the hottest CPU reading in five sweeps ranged from 90.68 to 106.24 °C. Several cores were hot at the same time. The controller tests replay those readings against both sensor selections. All five call for maximum fan speed. This short test does not establish normal idle temperatures, safe thresholds or a sustained control envelope.
+During builds on Mac14,6, the hottest CPU reading in five sweeps ranged from 90.68 to 106.24 °C. Several cores were hot at the same time. Earlier builds requested maximum cooling for all five peaks. Current tests use these temperatures as hypothetical group averages to check both sensor selections. The sweeps did not establish normal idle temperatures, safe thresholds or a sustained control envelope.
 
 The development app and helper passed local code signature checks for team 99PB6Z8PHR. The demo panel rendered from the signed app. Anonymous XPC tests used the production service delegate and a fake fan driver. The controller, session, journal, hardware and client tests cover failure paths with simulated writes.
 
@@ -20,7 +20,7 @@ During a later read-only check with the helper authorized, both fans reported ma
 
 During 16 consecutive read-only polls, the number of eligible CPU readings varied between 10, 23 and 30. The 20 keys starting with `Tp0` and seven starting with `Tp1` alternated between plausible readings and a pattern of zeros and offsets up to 8.425 °C. Three `Te` keys and four GPU keys continued to report temperatures. A previously active key moving to this pattern caused the old controller to stop. The updated controller checks the bank as a group. An isolated sensor failure still needs investigation.
 
-In one sample the CPU average was 70.83 °C and the peak was 90.08 °C on `Tp0g`. The previous controller would hand back at 90 °C. The new controller requests full cooling and separately checks macOS thermal pressure. Replay of all 16 samples passed, including eight bank transitions. A separate read-only run on one connection completed all 18 polls. Supervised validation must verify actual RPMs, continued control during bank changes and recovery under pressure.
+In one sample the CPU average was 70.83 °C and the peak was 90.08 °C on `Tp0g`. At this stage we replaced the 90 °C handoff with a maximum cooling request and a separate macOS thermal pressure check. Protocol 7 later changed the peak response. Replay of all 16 samples passed, including eight bank transitions. A separate read-only run on one connection completed all 18 polls.
 
 ### Transient sensor loss
 
@@ -81,7 +81,7 @@ One plausible cause is that both the first readback and the recovery read happen
 - Confirm exact whole-RPM target readback, including when either fan was initially stopped. Some firmware may modify a target between updates.
 - Measure the delay before mode and target reads settle. Recheck both modes several seconds after every handoff and rejected acquisition.
 - Look for 40.0 °C readings during warm-up and cooldown. The driver treats this as a possible inactive sensor marker. Mac14,6 can corroborate some exact 40 °C readings against their companion channels. Ambiguous readings can still interrupt cooling.
-- Measure how often thermal pressure interrupts control and how long cooling remains active during ordinary work. Confirm that high peaks command maximum airflow and watch for false stops during bank transitions.
+- Measure how often thermal pressure interrupts control and how long cooling remains active during ordinary work. Check the average threshold and the 100 °C peak override in replay. Watch for false stops during bank transitions.
 - Verify the helper can restore after an interrupted write. A blocked SMC call can delay the watchdog. A corrupt journal blocks new writes because ownership cannot be established.
 
 ## December 18, 2026

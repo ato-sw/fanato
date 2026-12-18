@@ -431,7 +431,7 @@ private struct MenuLogRow: Decodable {
     await model.readSample { app }
     var controller = Controller()
     let helper = Snapshot(temperatures: [.cpu: 69, .gpu: 46], fans: app.fans,
-                          hottestKeys: [.cpu: "Tp0A"], peaks: [.cpu: 91, .gpu: 50])
+                          hottestKeys: [.cpu: "Tp0A"], peaks: [.cpu: 101, .gpu: 50])
     let decision = try controller.step(snapshot: helper, settings: settings, now: 0)
     let reply = try JSONEncoder().encode(ControlReply(decision: decision, error: nil))
     model.settings = Settings(sensor: .gpu, target: 75, fullSpeed: 95)
@@ -464,7 +464,7 @@ private struct MenuLogRow: Decodable {
     #expect(first.sample?.cpu.key == "Tp01")
     #expect(first.traceAvailable == true)
     let trace = try #require(first.decision?.trace)
-    #expect(trace.cpuMean == 69 && trace.cpuPeak == 91 && trace.cpuHottestKey == "Tp0A")
+    #expect(trace.cpuMean == 69 && trace.cpuPeak == 101 && trace.cpuHottestKey == "Tp0A")
     #expect(trace.fans.first?.reasons.contains(.fullPeak) == true)
     #expect(decisions.last?.traceAvailable == false)
     #expect(decisions.last?.settings == model.settings)
@@ -1022,7 +1022,7 @@ private func thermalSample(_ gpu: Double) -> Snapshot {
     #expect(model.error?.contains(Monitor.manualAdvice) == false)
 }
 
-@Test @MainActor func menuHotStartContinuesThroughPeaks() async throws {
+@Test @MainActor func menuHotStartContinuesWithoutGuessingWhyFansAreAtMaximum() async throws {
     let link = FakeLink()
     let model = Monitor(demo: true, demoLink: { link })
     let hot = Snapshot(temperatures: [.cpu: 60, .gpu: 67], fans: thermalSample(62).fans,
@@ -1040,16 +1040,73 @@ private func thermalSample(_ gpu: Double) -> Snapshot {
     let max = Decision(baseline: 36, rpms: [5600])
     link.reply?(try JSONEncoder().encode(ControlReply(decision: max, error: nil)))
     await waitUntil { model.state.decision == max }
-    #expect(model.notice?.contains("GPU (Tg05) at 98.0") == true)
-    model.settings.setFullSpeed(100)
     #expect(model.notice == nil)
-    model.settings.setFullSpeed(98)
-    #expect(model.notice?.contains("Maximum cooling") == true)
     await model.readSample { hot }
     #expect(link.updates == 2)
+    // A legacy helper could attribute a command to a sub-100 °C peak.
+    let legacy = Data("""
+        {"decision":{"baseline":36,"rpms":[5600],"trace":{
+          "settings":{"sensor":"cpu","target":70,"fullSpeed":90},
+          "cpuMean":60,"cpuPeak":79,"gpuMean":67,"gpuPeak":98,"gpuHottestKey":"Tg05",
+          "intervalSeconds":2,"filteredMean":60,"trendLead":0,"baseDemand":0,
+          "storedCorrection":0,"appliedCorrection":0,"regularDemand":0,"sustainedPeak":98,"peakFloor":1,
+          "fans":[{"id":0,"minimumRPM":1200,"maximumRPM":5600,"measuredRPM":2300,
+                   "requestedRPM":5600,"reasons":["fullPeak"]}]
+        }}}
+        """.utf8)
+    link.reply?(legacy)
+    await waitUntil { model.state.pending == nil }
+    #expect(model.state.decision?.trace?.gpuPeak == 98)
+    #expect(model.notice == nil)
     #expect(!model.stopping)
     model.stop()
     #expect(model.notice == nil)
+    link.stopped?(nil)
+    await waitUntil { link.invalidated }
+}
+
+@Test(arguments: [Sensor.cpu, .gpu])
+@MainActor func menuExplainsTheConfirmedAverageDespiteNewReadingsAndSettings(_ group: Sensor) async throws {
+    let link = FakeLink()
+    let model = Monitor(demo: true, demoLink: { link })
+    model.settings.setFullSpeed(85)
+    model.start()
+    await model.readSample { thermalSample(60) }
+    var controller = Controller()
+    let helper = Snapshot(temperatures: group == .cpu ? [.cpu: 85, .gpu: 68] : [.cpu: 64, .gpu: 86],
+                          fans: thermalSample(60).fans, peaks: [.cpu: 98, .gpu: 88])
+    let result = try controller.step(snapshot: helper, settings: model.settings, now: 0)
+    model.settings.setFullSpeed(99)
+    await model.readSample { thermalSample(102) }
+    #expect(model.notice == nil)
+    link.reply?(try JSONEncoder().encode(ControlReply(decision: result, error: nil)))
+    await waitUntil { model.state.decision == result }
+    let notice = try #require(model.notice)
+    #expect(notice.contains(group == .cpu ? "CPU average" : "GPU average"))
+    #expect(notice.contains(group == .cpu ? "85.0" : "86.0"))
+    #expect(notice.contains("Maximum cooling"))
+    #expect(!notice.contains("Tg05"))
+    model.stop()
+    #expect(model.notice == nil)
+    link.stopped?(nil)
+    await waitUntil { link.invalidated }
+}
+
+@Test @MainActor func menuAttributesPeakOverrideToTheHelpersHottestProbe() async throws {
+    let link = FakeLink()
+    let model = Monitor(demo: true, demoLink: { link })
+    model.start()
+    await model.readSample { thermalSample(98) }
+    var controller = Controller()
+    let helper = Snapshot(temperatures: [.cpu: 72, .gpu: 92], fans: thermalSample(60).fans,
+                          hottestKeys: [.cpu: "Tp0A"], peaks: [.cpu: 100, .gpu: 94])
+    let result = try controller.step(snapshot: helper, settings: model.settings, now: 0)
+    link.reply?(try JSONEncoder().encode(ControlReply(decision: result, error: nil)))
+    await waitUntil { model.state.decision == result }
+    let notice = try #require(model.notice)
+    #expect(notice.contains("CPU") && notice.contains("Tp0A") && notice.contains("100.0"))
+    #expect(notice.contains("Maximum cooling"))
+    model.stop()
     link.stopped?(nil)
     await waitUntil { link.invalidated }
 }
@@ -1322,17 +1379,19 @@ private func thermalSample(_ gpu: Double) -> Snapshot {
     #expect(keys("sp78") == ["TB0T"])
     #expect(keys("unknown").isEmpty)
     let primary = try #require(data.sections(matching: "Tp01").first?.rows.first)
-    #expect(primary.report(fullSpeed: 90).contains("Average"))
-    #expect(!primary.highPeak(66))
+    #expect(primary.report.contains("Average"))
+    #expect(!primary.highPeak)
     let secondary = try #require(data.sections(matching: "Tp00").first?.rows.first)
-    let report = secondary.report(fullSpeed: 63)
-    for field in ["CPU performance", "Bank 1", "Tp00", "63.2 °C", "Peak only", "Threshold reached"] {
+    let report = secondary.report
+    for field in ["CPU performance", "Bank 1", "Tp00", "63.2 °C", "Peak only"] {
         #expect(report.contains(field))
     }
     #expect(!report.contains("Full speed"))
-    #expect(!secondary.report(fullSpeed: 64).contains("Threshold reached"))
-    let battery = try #require(data.sections(matching: "Battery").first?.rows.first)
-    #expect(!battery.highPeak(32))
+    #expect(!report.contains("Threshold reached"))
+    let peak = TemperatureReading(key: "Tp00", group: .cpu, celsius: 100)
+    #expect(peak.report.contains("Threshold reached"))
+    #expect(!TemperatureReading(key: "Tp01", group: .cpu, celsius: 99.9).highPeak)
+    #expect(!TemperatureReading(key: "TB0T", group: nil, celsius: 102).highPeak)
 }
 
 @Test func menuDetectsInactiveBankOnlyOnCompleteScan() {

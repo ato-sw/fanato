@@ -8,10 +8,10 @@ private final class FakeHardware: SessionHardware {
     var restores = 0
 
     func snapshot() throws -> Snapshot {
-        Snapshot(temperatures: [.cpu: 45, .gpu: 60],
+        Snapshot(temperatures: [.cpu: 72, .gpu: 60],
                  fans: [Fan(id: 0, rpm: 2000, minimum: 1000, maximum: 5000)],
                  hottestKeys: [.cpu: "Tp01", .gpu: "Tg0X"],
-                 peaks: [.cpu: 65, .gpu: 72])
+                 peaks: [.cpu: 77, .gpu: 82])
     }
 
     func apply(_ rpms: [Double]) throws { applied = rpms }
@@ -58,6 +58,10 @@ final class XPCIntegrationTests: XCTestCase {
         try roundTrip(version: 5)
     }
 
+    func testLegacyPeakThresholdRejected() throws {
+        try roundTrip(version: 6)
+    }
+
     private func roundTrip(ending: Ending = .stop, version: Int? = CoolingRequest.currentVersion) throws {
         let hardware = FakeHardware()
         let disconnected = ending == .disconnect ? expectation(description: "service observed disconnect") : nil
@@ -102,14 +106,14 @@ final class XPCIntegrationTests: XCTestCase {
                 XCTAssertEqual(reply?.decision?.rpms, [5000])
                 let trace = reply?.decision?.trace
                 XCTAssertEqual(trace?.settings, settings)
-                XCTAssertEqual(trace?.cpuMean, 45)
-                XCTAssertEqual(trace?.cpuPeak, 65)
+                XCTAssertEqual(trace?.cpuMean, 72)
+                XCTAssertEqual(trace?.cpuPeak, 77)
                 XCTAssertEqual(trace?.cpuHottestKey, "Tp01")
                 XCTAssertEqual(trace?.gpuMean, 60)
-                XCTAssertEqual(trace?.gpuPeak, 72)
+                XCTAssertEqual(trace?.gpuPeak, 82)
                 XCTAssertEqual(trace?.gpuHottestKey, "Tg0X")
                 XCTAssertEqual(trace?.fans.first?.requestedRPM, 5000)
-                XCTAssertEqual(trace?.fans.first?.reasons, [.fullPeak])
+                XCTAssertEqual(trace?.fans.first?.reasons, [.fullAverage])
             }
             updated.fulfill()
         }

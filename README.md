@@ -21,8 +21,10 @@ Adaptive cooling needs one or two controllable fans and readings from both CPU a
 1. Return other fan controllers to Auto, then quit them.
 2. Click **Install cooling helper** and approve it in System Settings if prompted.
 3. Choose **CPU** or **GPU** to guide cooling. Fanato watches both for hot spots.
-4. Set **Target** to your preferred temperature and **Full speed** to the point where you want maximum cooling. Start with 70 °C and 90 °C.
+4. Set **Target** for the selected average. **Full speed** applies to either the CPU or GPU average. Start with 70 °C and 90 °C.
 5. Turn on **Adaptive cooling**.
+
+With a 90 °C full-speed setting, a 75 °C CPU average and one 91 °C sensor reading won’t send the fans to maximum. Repeated hot spots above 90 °C can gradually increase cooling. A valid reading of 100 °C or more on a monitored CPU or GPU sensor requests maximum speed immediately.
 
 **Waiting for fans** means at least one fan is idle. Leave the switch on. Fanato can take over when all fans report Auto and both temperature readings are available. Until then, macOS decides when to start the fans, even above your target.
 

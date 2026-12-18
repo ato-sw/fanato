@@ -13,41 +13,34 @@ public enum ControlError: LocalizedError {
 }
 
 extension Snapshot {
-    // Only a complete pair of consistent primary readings can establish
-    // that the hottest probe is outside the averages. On generic hardware
-    // every probe is primary, so this maximum equals the overall peak.
-    fileprivate var primaryPeak: Double? {
-        var hottest = 0.0
-        for sensor in Sensor.allCases {
-            guard let primary = primaryReadings?[sensor], primary.count > 0,
-                  !primary.hottestKey.isEmpty, let mean = temperatures[sensor], let peak = peaks[sensor],
-                  primary.peak >= mean, primary.peak <= peak else { return nil }
-            if primary.peak < peak {
-                guard let key = hottestKeys[sensor], !key.isEmpty, key != primary.hottestKey else { return nil }
-            }
-            hottest = max(hottest, primary.peak)
-        }
-        return hottest
-    }
-
+    /// Describes an immediate maximum cooling trigger in these readings.
+    /// Only the helper's decision trace can confirm the actual command.
     public func peakCoolingReason(fullSpeed: Double) -> String? {
-        guard let value = peaks.values.max(), value >= fullSpeed,
-              let sensor = Sensor.allCases.first(where: { peaks[$0] == value }) else { return nil }
-        let key = hottestKeys[sensor].map { " (\($0))" } ?? ""
-        let reading = String(format: "%.1f", value)
-        return "\(sensor.rawValue.uppercased())\(key) at \(reading) °C. Maximum cooling."
+        guard Settings.fullSpeedRange.contains(fullSpeed),
+              Sensor.allCases.allSatisfy(hasValidReadings(for:)) else { return nil }
+        if let peak = peaks.values.max(), peak >= Controller.peakOverride,
+           let sensor = Sensor.allCases.first(where: { peaks[$0] == peak }) {
+            let key = hottestKeys[sensor].map { " (\($0))" } ?? ""
+            return "\(sensor.rawValue.uppercased()) peak\(key) at \(String(format: "%.1f", peak)) °C. Maximum cooling."
+        }
+        guard let mean = temperatures.values.max(), mean >= fullSpeed,
+              let sensor = Sensor.allCases.first(where: { temperatures[$0] == mean }) else { return nil }
+        return "\(sensor.rawValue.uppercased()) average at \(String(format: "%.1f", mean)) °C. Maximum cooling."
     }
 }
 
 /// Keep one instance per uninterrupted control session. Discard it on any failure.
 public struct Controller: Sendable {
+    public static let peakRampStart = 90.0
+    public static let peakOverride = 100.0
+
     private struct State: Sendable {
         let time: TimeInterval
         let sensor: Sensor
         let raw: Double
-        let hottest: Double
-        let fullSpeed: Double
-        let secondaryFloor: Double?
+        let otherMean: Double
+        let cpuPeak: Double
+        let gpuPeak: Double
         let learned: Double
         let filtered: Double
         let correction: Double
@@ -60,37 +53,10 @@ public struct Controller: Sendable {
 
     public init() {}
 
-    private func peakDemand(snapshot: Snapshot, hottest: Double, sustainedPeak: Double,
-                            settings: Settings) -> Double {
-        let full = settings.fullSpeed
-        func ramp(_ temperature: Double) -> Double {
-            max(0, 1 + (temperature - full) / min(8, full - settings.target))
-        }
-
-        if hottest < full {
-            let normal = ramp(sustainedPeak)
-            // A retreating secondary spike must not trigger a larger command
-            // one poll late. Restore the usual ramp after this one interval.
-            guard let previous, let floor = previous.secondaryFloor,
-                  full >= previous.fullSpeed, let primary = snapshot.primaryPeak else { return normal }
-            return min(normal, max(floor, ramp(primary)))
-        }
-
-        // Permit one intermediate step only for an isolated secondary peak.
-        // The two-poll check spans both groups and survives sensor changes.
-        let immediate = min(full + 5, 95)
-        guard let previous, full >= previous.fullSpeed, sustainedPeak < full,
-              hottest < immediate, let primary = snapshot.primaryPeak, primary < full else { return 1 }
-        // From 40% at the threshold to 100% at the immediate override.
-        // At settings ≥ 95 °C the guard already returned maximum cooling.
-        let response = 0.40 + 0.60 * (hottest - full) / (immediate - full)
-        return max(response, ramp(sustainedPeak), ramp(primary))
-    }
-
     // Only integrate sustained load. Use the lower of the raw and smoothed
     // means so the correction drops promptly when the load ends.
     private func loadCorrection(settings: Settings, raw: Double, filtered: Double,
-                                headroom: Double, peakFloor: Double, dt: Double) -> Double {
+                                headroom: Double, fullSpeed: Bool, dt: Double) -> Double {
         // Re-clamp to any new thresholds rather than dropping airflow when
         // the user moves a slider under load.
         guard let previous, previous.sensor == settings.sensor else { return 0 }
@@ -100,7 +66,7 @@ public struct Controller: Sendable {
         // that limit but preserve prior correction until the load eases.
         let limit = min(0.40, 0.10 * excess)
         let retained = min(limit, previous.correction)
-        guard peakFloor < 1, retained < headroom else { return retained }
+        guard !fullSpeed, retained < headroom else { return retained }
         let lastExcess = min(previous.raw, previous.filtered) - settings.target - 1
         let sustained = max(0, min(excess, lastExcess))
         return min(limit, headroom, retained + 0.0025 * sustained * dt)
@@ -113,7 +79,6 @@ public struct Controller: Sendable {
               Sensor.allCases.allSatisfy(snapshot.hasValidReadings(for:)),
               let cpuMean = snapshot.temperatures[.cpu], let cpuPeak = snapshot.peaks[.cpu],
               let gpuMean = snapshot.temperatures[.gpu], let gpuPeak = snapshot.peaks[.gpu],
-              let hottest = snapshot.peaks.values.max(),
               (1...2).contains(fans.count),
               Set(fans.map(\.id)).count == fans.count,
               fans.allSatisfy({ fan in
@@ -125,6 +90,8 @@ public struct Controller: Sendable {
             throw ControlError.staleSample
         }
 
+        let hottest = max(cpuPeak, gpuPeak)
+        let hottestMean = max(cpuMean, gpuMean)
         let history = previous?.sensor == settings.sensor ? previous : nil
         let baselineCap = min(50, settings.target - 10)
         let seed = history?.learned ?? 40
@@ -154,27 +121,59 @@ public struct Controller: Sendable {
             lead = max(0, min(3 * rise, 3, raw - filtered, excess))
             base = 0.10 + 0.90 * min(1, (excess + lead) / gap)
         }
-        // Keep the raw two-poll minimum visible even when a peak overrides it.
-        let sustainedPeak = min(hottest, previous?.hottest ?? hottest)
-        let peakFloor = peakDemand(snapshot: snapshot, hottest: hottest, sustainedPeak: sustainedPeak,
-                                   settings: settings)
-        let secondaryFloor = hottest >= settings.fullSpeed && peakFloor < 1 ? peakFloor : nil
+        // Only a raw group average reaching the slider or an extreme
+        // individual reading can override the rise limit, even on takeover.
+        let fullSpeedReason: CoolingTrace.Reason?
+        if hottest >= Self.peakOverride {
+            fullSpeedReason = .fullPeak
+        } else if hottestMean >= settings.fullSpeed {
+            fullSpeedReason = .fullAverage
+        } else {
+            fullSpeedReason = nil
+        }
+
+        // Require consecutive readings from the same group. Switching the
+        // selected sensor changes the curve, but preserves both groups' history.
+        let sustainedPeak = previous.map {
+            max(min(cpuPeak, $0.cpuPeak), min(gpuPeak, $0.gpuPeak))
+        } ?? 0
+        let peakFloor = fullSpeedReason == .fullPeak ? 1 :
+            max(0, (sustainedPeak - Self.peakRampStart) / (Self.peakOverride - Self.peakRampStart))
+        let otherMean = settings.sensor == .cpu ? gpuMean : cpuMean
+        let sustainedMean = previous.map {
+            min(otherMean, $0.sensor == settings.sensor ? $0.otherMean : $0.raw)
+        } ?? 0
+        let averageFloor = otherMean >= settings.fullSpeed ? 1 :
+            max(0, 1 + (sustainedMean - settings.fullSpeed) / min(8, gap))
+
         let headroom = 0.80 * (1 - base)
         let correction = loadCorrection(settings: settings, raw: raw, filtered: filtered,
-                                        headroom: headroom, peakFloor: peakFloor, dt: dt)
+                                        headroom: headroom, fullSpeed: fullSpeedReason != nil, dt: dt)
         let applied = min(correction, headroom)
         let demand = base + applied
-        // Ease off faster after a burst only when the current mean is below
-        // target and every probe is more than 8 °C from full speed.
-        let fallRate = raw < settings.target && hottest < settings.fullSpeed - 8 ? 0.09 : 0.06
+        let desired = max(demand, averageFloor, peakFloor)
+        var reasons: [CoolingTrace.Reason]
+        if let fullSpeedReason {
+            reasons = [fullSpeedReason]
+        } else if desired > demand {
+            reasons = [averageFloor >= peakFloor ? .averageRamp : .peakRamp]
+        } else {
+            reasons = [base == 0 ? .minimum : (excess <= 0 ? .nearTarget : .aboveTarget)]
+            if lead > 0 { reasons.append(.rising) }
+            if applied > 0 { reasons.append(.sustained) }
+        }
+        let cool = raw < settings.target && hottestMean < settings.fullSpeed - 8
+            && hottest < Self.peakRampStart
+        let fallRate = cool ? 0.09 : 0.06
 
         var rpms: [Double] = []
         var fanTraces: [CoolingTrace.FanTrace] = []
         var lag = Array(repeating: 0.0, count: fans.count)
         for (index, fan) in fans.enumerated() {
             let span = fan.maximum - fan.minimum
-            let regular = fan.minimum + demand * span
-            var rpm = regular
+            let target = fan.minimum + desired * span
+            var requested = fan.maximum
+            var fanReasons = reasons
             if let previous {
                 guard fans.count == previous.fans.count,
                       fan.id == previous.fans[index].id,
@@ -185,33 +184,19 @@ public struct Controller: Sendable {
                     lag[index] = previous.lag[index] + dt
                     guard lag[index] < 10 else { throw ControlError.stalled }
                 }
-                // Rise faster than we retreat. Scale both limits by elapsed seconds.
-                rpm = min(commanded + span * 0.20 * dt, max(commanded - span * fallRate * dt, rpm))
-            } else {
+                if fullSpeedReason == nil {
+                    // All gradual cooling demands share the same rate limits.
+                    requested = min(commanded + span * 0.20 * dt, max(commanded - span * fallRate * dt, target))
+                    if requested < target { fanReasons.append(.riseLimited) }
+                    if requested > target { fanReasons.append(.fallLimited) }
+                }
+            } else if fullSpeedReason == nil {
                 // Avoid an abrupt drop when taking over from automatic cooling.
-                rpm = max(fan.rpm, rpm)
+                requested = max(fan.rpm, target)
+                if requested > target { fanReasons = [.takeoverHold] }
             }
-            // Either group's raw peak can bypass the normal upward rate limit.
-            let minimum = fan.minimum + peakFloor * span
-            let requested = min(fan.maximum, max(minimum, rpm))
-            rpms.append(requested)
+            rpms.append(min(fan.maximum, requested))
 
-            // Attribute the final command to the overriding rule, or to the
-            // curve components and any rate limit applied to their result.
-            var reasons: [CoolingTrace.Reason]
-            if peakFloor == 1 {
-                reasons = [.fullPeak]
-            } else if minimum > rpm {
-                reasons = [secondaryFloor == nil ? .peakRamp : .secondaryPeak]
-            } else if previous == nil && rpm > regular {
-                reasons = [.takeoverHold]
-            } else {
-                reasons = [base == 0 ? .minimum : (excess <= 0 ? .nearTarget : .aboveTarget)]
-                if lead > 0 { reasons.append(.rising) }
-                if applied > 0 { reasons.append(.sustained) }
-                if rpm < regular { reasons.append(.riseLimited) }
-                if rpm > regular { reasons.append(.fallLimited) }
-            }
             // Match the helper's integer SMC targets, preserving the fractional
             // command in controller state for subsequent rate calculations.
             func targetRPM(_ value: Double) -> Int {
@@ -219,10 +204,10 @@ public struct Controller: Sendable {
             }
             fanTraces.append(.init(id: fan.id, minimumRPM: fan.minimum, maximumRPM: fan.maximum,
                                    measuredRPM: fan.rpm, previousRPM: previous.map { targetRPM($0.rpms[index]) },
-                                   requestedRPM: targetRPM(requested), reasons: reasons))
+                                   requestedRPM: targetRPM(requested), reasons: fanReasons))
         }
-        previous = State(time: now, sensor: settings.sensor, raw: raw, hottest: hottest,
-                         fullSpeed: settings.fullSpeed, secondaryFloor: secondaryFloor, learned: learned,
+        previous = State(time: now, sensor: settings.sensor, raw: raw, otherMean: otherMean,
+                         cpuPeak: cpuPeak, gpuPeak: gpuPeak, learned: learned,
                          filtered: filtered, correction: correction, fans: fans, rpms: rpms, lag: lag)
         let cpu = snapshot.primaryReadings?[.cpu], gpu = snapshot.primaryReadings?[.gpu]
         let trace = CoolingTrace(
@@ -233,7 +218,7 @@ public struct Controller: Sendable {
             gpuPrimaryPeak: gpu?.peak, gpuPrimaryHottestKey: gpu?.hottestKey, gpuPrimaryCount: gpu?.count,
             intervalSeconds: dt, filteredMean: filtered, trendLead: lead, baseDemand: base,
             storedCorrection: correction, appliedCorrection: applied, regularDemand: demand,
-            sustainedPeak: sustainedPeak, peakFloor: peakFloor, fans: fanTraces
+            sustainedPeak: sustainedPeak, peakFloor: peakFloor, fans: fanTraces, averageFloor: averageFloor
         )
         return Decision(baseline: baseline, rpms: rpms, trace: trace)
     }

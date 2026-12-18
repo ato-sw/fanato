@@ -17,7 +17,7 @@ private final class Fake: SessionHardware {
     var duringSnapshot: (() -> Void)?
     var duringRestore: (() -> Void)?
     var beforeWrite: (() -> Void)?
-    var request: Data { Data(#"{"version":6,"settings":{"sensor":"cpu","target":70,"fullSpeed":90}}"#.utf8) }
+    var request: Data { Data(#"{"version":7,"settings":{"sensor":"cpu","target":70,"fullSpeed":90}}"#.utf8) }
     func snapshot() throws -> Snapshot {
         now += delay
         duringSnapshot?()
@@ -58,7 +58,7 @@ struct SessionTests {
         }
         hw.gpuPeak = 91.25
         let result = session.update(client, hw.request)
-        #expect(result.decision?.rpms == [5300])
+        #expect(result.decision?.rpms == [1200])
         #expect(result.decision?.trace?.gpuPeak == 91.25)
         #expect(result.decision?.trace?.fans.first?.measuredRPM == hw.rpm)
         #expect(result.stopReason == nil)
@@ -114,13 +114,15 @@ struct SessionTests {
             try encoder.encode(CoolingRequest(version: 3, settings: settings)),
             try encoder.encode(CoolingRequest(version: 4, settings: settings)),
             try encoder.encode(CoolingRequest(version: 5, settings: settings)),
-            try encoder.encode(CoolingRequest(version: 7, settings: settings)),
+            try encoder.encode(CoolingRequest(version: 6, settings: settings)),
+            try encoder.encode(CoolingRequest(version: 8, settings: settings)),
             try encoder.encode(CoolingRequest(settings: Settings(sensor: .cpu, target: 70, fullSpeed: 74))),
             try encoder.encode(CoolingRequest(settings: Settings(sensor: .cpu, target: 70, fullSpeed: 101))),
             Data(#"{"version":3,"settings":{"sensor":"cpu","target":70}}"#.utf8),
             Data(#"{"version":4,"settings":{"sensor":"cpu","target":70}}"#.utf8),
             Data(#"{"version":5,"settings":{"sensor":"cpu","target":70}}"#.utf8),
             Data(#"{"version":6,"settings":{"sensor":"cpu","target":70}}"#.utf8),
+            Data(#"{"version":7,"settings":{"sensor":"cpu","target":70}}"#.utf8),
             Data(#"{"settings":{"sensor":"cpu","target":70}}"#.utf8)
         ] {
             let hw = Fake(), session = hw.session()
@@ -140,10 +142,16 @@ struct SessionTests {
         struct OldSettings: Decodable { let sensor: Sensor; let target: Double }
         struct OldRequest: Decodable { let version: Int; let settings: OldSettings }
         let old = try JSONDecoder().decode(OldRequest.self, from: payload)
-        #expect(old.version == 6)
+        #expect(old.version == 7)
         #expect(old.settings.sensor == settings.sensor)
         #expect(old.settings.target == settings.target)
         #expect(throws: DecodingError.self) { try JSONDecoder().decode(OldSettings.self, from: payload) }
+    }
+
+    @Test func averageAndLegacyTraceReasonsSurviveDecoding() throws {
+        let payload = Data(#"["fullAverage","averageRamp","secondaryPeak"]"#.utf8)
+        let reasons = try JSONDecoder().decode([CoolingTrace.Reason].self, from: payload)
+        #expect(reasons.map(\.rawValue) == ["fullAverage", "averageRamp", "secondaryPeak"])
     }
 
     @Test(arguments: [true, false])
@@ -355,12 +363,22 @@ struct SessionTests {
         #expect(s.update(b, hw.request).error != nil)
     }
 
-    @Test func highPeaksMaximizeCoolingUntilSystemPressureRevokesConnection() {
+    @Test func sustainedPeaksRampUntilEmergencyThenPressureRevokesConnection() throws {
         let hw = Fake(), s = hw.session(), a = s.connect()
-        for peak in [90.0, 90.1, 99, 95, 97, 94, 102] {
+        for peak in [80.0, 96, 96, 100, 102] {
             hw.gpuPeak = peak
-            #expect(s.update(a, hw.request).decision?.rpms == [5300])
-            hw.rpm = 5300
+            let decision = try #require(s.update(a, hw.request).decision)
+            let rpm = try #require(decision.rpms.first)
+            if peak >= 100 {
+                #expect(rpm == 5300)
+                #expect(decision.trace?.fans.first?.reasons == [.fullPeak])
+            } else if hw.now == 4 {
+                #expect(rpm > 1200 && rpm < 5300)
+                #expect(decision.trace?.fans.first?.reasons == [.peakRamp, .riseLimited])
+            } else {
+                #expect(rpm < 5300)
+            }
+            hw.rpm = rpm
             hw.now += 2
         }
         #expect(hw.restores == 1)
@@ -372,7 +390,7 @@ struct SessionTests {
         #expect(hw.restores == 2)
         hw.hot = false
         #expect(s.update(a, hw.request).error != nil)
-        #expect(hw.writes == 7)
+        #expect(hw.writes == 5)
     }
 
     @Test func canceledIdleSleepKeepsOwner() {

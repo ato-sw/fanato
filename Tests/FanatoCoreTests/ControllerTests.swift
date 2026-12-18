@@ -15,6 +15,19 @@ struct ControllerTests {
         })
     }
 
+    @Test func singleHotCoreLeavesTheAverageCurveInControl() throws {
+        let custom = Settings(sensor: .cpu, target: 68, fullSpeed: 90)
+        var controller = Controller()
+        let initial = try controller.step(snapshot: sample(75, gpu: 62), settings: custom, now: 0)
+        let spike = Snapshot(temperatures: [.cpu: 75, .gpu: 62], fans: sample(75, feedback: initial.rpms).fans,
+                             hottestKeys: [.cpu: "Tp0A"], peaks: [.cpu: 90.7, .gpu: 64])
+        let result = try controller.step(snapshot: spike, settings: custom, now: 2)
+        // 38.64% base demand plus 3% for two seconds of sustained load.
+        #expect(result.rpms.map { $0.rounded() } == [2665, 2498])
+        #expect(result.trace?.peakFloor == 0)
+        #expect(result.trace?.fans.first?.reasons == [.aboveTarget, .sustained])
+    }
+
     @Test func warmUpHoldAndCooldown() throws {
         var controller = Controller()
         _ = try controller.step(snapshot: sample(32), settings: settings, now: 0)
@@ -57,21 +70,21 @@ struct ControllerTests {
         #expect(try controller.step(snapshot: cool, settings: settings, now: 2).rpms == [3280, 4320])
     }
 
-    @Test func fasterCooldownRequiresSelectedMeanAndBothRawPeaksBelowThresholds() throws {
+    @Test func fasterCooldownRequiresCoolAveragesAndNoHotSpot() throws {
         let custom = Settings(sensor: .gpu, target: 65, fullSpeed: 80)
         var takeover = Controller()
         let initial = sample(66, gpu: 64, feedback: [5000, 6000])
         _ = try takeover.step(snapshot: initial, settings: custom, now: 0)
-        for (gpu, cpuPeak, gpuPeak, rate) in [
-            (64.9, 71.9, 71.9, 0.09),
-            (65.0, 71.9, 71.9, 0.06),
-            (65.1, 71.9, 71.9, 0.06),
-            (64.9, 72.0, 71.9, 0.06),
-            (64.9, 71.9, 72.0, 0.06),
-            (64.9, 73.0, 71.9, 0.06),
+        for (cpu, gpu, cpuPeak, gpuPeak, rate) in [
+            (71.9, 64.9, 89.9, 89.9, 0.09),
+            (71.9, 65.0, 71.9, 71.9, 0.06),
+            (71.9, 65.1, 71.9, 71.9, 0.06),
+            (72.0, 64.9, 72.0, 71.9, 0.06),
+            (71.9, 64.9, 90.0, 71.9, 0.06),
+            (71.9, 64.9, 71.9, 90.0, 0.06),
         ] {
             var controller = takeover
-            let reading = Snapshot(temperatures: [.cpu: 66, .gpu: gpu], fans: initial.fans,
+            let reading = Snapshot(temperatures: [.cpu: cpu, .gpu: gpu], fans: initial.fans,
                                    peaks: [.cpu: cpuPeak, .gpu: gpuPeak])
             let result = try controller.step(snapshot: reading, settings: custom, now: 1)
             #expect(result.rpms == [5000 - 4000 * rate, 6000 - 6000 * rate])
@@ -91,7 +104,7 @@ struct ControllerTests {
         #expect(idle.rpms == [1000, 0])
         let hot = try controller.step(snapshot: sample(50, gpu: 90), settings: settings, now: 12.6)
         #expect(hot.rpms == spike.rpms)
-        #expect(hot.trace?.fans.first?.reasons == [.fullPeak])
+        #expect(hot.trace?.fans.first?.reasons == [.fullAverage])
     }
 
     @Test func traceReportsIntegerTargetsWithoutRoundingControllerState() throws {
@@ -113,7 +126,7 @@ struct ControllerTests {
         #expect(step.reasons == [.minimum, .fallLimited])
         let floor = try controller.step(snapshot: cool, settings: settings, now: 4)
         #expect(floor.trace?.fans.first?.requestedRPM == 1001)
-        let hot = Snapshot(temperatures: cool.temperatures, fans: [fan], peaks: [.cpu: 59, .gpu: 91])
+        let hot = Snapshot(temperatures: cool.temperatures, fans: [fan], peaks: [.cpu: 59, .gpu: 100])
         let peak = try controller.step(snapshot: hot, settings: settings, now: 6)
         #expect(peak.trace?.fans.first?.requestedRPM == 5000)
         #expect(peak.trace?.fans.first?.reasons == [.fullPeak])
@@ -254,10 +267,10 @@ struct ControllerTests {
     }
 
     @Test func hotterPeaksCannotReduceSustainedAirflow() throws {
-        // With an 80 °C mean, 86.5 °C puts the peak floor just above the 55%
-        // base. That floor must not prevent the mean from building toward 91%.
-        for (peaks, fraction) in [([86.0], 0.91), ([86.5], 0.91), ([86.5, 87, 88, 89], 0.91),
-                                  ([89.5], 0.9375), ([89.9], 0.9875), ([90], 1)] {
+        // At 80 °C the correction builds toward 91% even when a hot spot
+        // temporarily calls for more than the 55% base demand.
+        for (peaks, fraction) in [([89.9], 0.91), ([90], 0.91), ([95.6, 97, 98, 99], 0.91),
+                                  ([99.5], 0.95), ([99.9], 0.99), ([100], 1)] {
             var controller = Controller()
             var rpm = 0.0
             for poll in 0...20 {
@@ -270,16 +283,16 @@ struct ControllerTests {
         }
     }
 
-    @Test(arguments: [90.0, 95.0])
-    func fullSpeedOverrideDoesNotAccumulateExtraDemand(peak: Double) throws {
+    @Test(arguments: [true, false])
+    func fullSpeedOverrideDoesNotAccumulateExtraDemand(hotAverage: Bool) throws {
         var controller = Controller()
-        let hot = Snapshot(temperatures: [.cpu: 75, .gpu: 65], fans: [
+        let hot = Snapshot(temperatures: [.cpu: 75, .gpu: hotAverage ? 90 : 65], fans: [
             Fan(id: 0, rpm: 5000, minimum: 1000, maximum: 5000)
-        ], peaks: [.cpu: 75, .gpu: peak])
+        ], peaks: [.cpu: 75, .gpu: hotAverage ? 90 : 100])
         for time in stride(from: 0.0, through: 60, by: 2) {
             #expect(try controller.step(snapshot: hot, settings: settings, now: time).rpms == [5000])
         }
-        let warm = Snapshot(temperatures: hot.temperatures, fans: hot.fans)
+        let warm = Snapshot(temperatures: [.cpu: 75, .gpu: 65], fans: hot.fans)
         for time in stride(from: 62.0, through: 72, by: 2) {
             let result = try controller.step(snapshot: warm, settings: settings, now: time)
             if time == 72 { #expect(result.rpms[0].rounded() == 2780) }
@@ -378,10 +391,16 @@ struct ControllerTests {
         #expect(switched.rpms == [2600, 2400])
     }
 
-    @Test func hottestGroupOverridesSelectedGroup() throws {
+    @Test(arguments: Sensor.allCases, Sensor.allCases)
+    func eitherRawAverageImmediatelyOverridesFilteringAndRiseLimit(selected: Sensor, hot: Sensor) throws {
+        let custom = Settings(sensor: selected, target: 70, fullSpeed: 80)
         var controller = Controller()
-        let hot = try controller.step(snapshot: sample(30, gpu: 90), settings: settings, now: 0)
-        #expect(hot.rpms == [5000, 6000])
+        _ = try controller.step(snapshot: sample(35), settings: custom, now: 0)
+        let reading = hot == .cpu ? sample(80) : sample(35, gpu: 80)
+        let result = try controller.step(snapshot: reading, settings: custom, now: 0.1)
+        #expect(result.rpms == [5000, 6000])
+        #expect(result.trace?.fans.first?.reasons == [.fullAverage])
+        #expect(result.trace?.peakFloor == 0)
     }
 
     @Test func averageDrivesCurveWhilePeakProtectsBothGroups() throws {
@@ -394,13 +413,24 @@ struct ControllerTests {
         #expect(gpuResult.baseline == 32)
         #expect(gpuResult.rpms == [1000, 0])
 
-        let boost = Snapshot(temperatures: averaged.temperatures, fans: fans, peaks: [.cpu: 90, .gpu: 65])
+        let boost = Snapshot(temperatures: averaged.temperatures, fans: fans, peaks: [.cpu: 100, .gpu: 65])
         #expect(try gpu.step(snapshot: boost, settings: gpuSettings, now: 2).rpms == [5000, 6000])
-        let spike = Snapshot(temperatures: averaged.temperatures, fans: fans, hottestKeys: [.gpu: "Tg04"],
-                             peaks: [.cpu: 71, .gpu: 90])
-        #expect(spike.peakCoolingReason(fullSpeed: 90)?.contains("GPU (Tg04) at 90.0") == true)
-        #expect(spike.peakCoolingReason(fullSpeed: 95) == nil)
+        let spike = Snapshot(temperatures: averaged.temperatures, fans: fans, peaks: [.cpu: 71, .gpu: 100])
         #expect(try cpu.step(snapshot: spike, settings: settings, now: 4).rpms == [5000, 6000])
+    }
+
+    @Test func snapshotReasonDescribesOnlyValidImmediateTriggers() throws {
+        let warm = Snapshot(temperatures: [.cpu: 75, .gpu: 62], fans: fans, peaks: [.cpu: 90.7, .gpu: 65])
+        #expect(warm.peakCoolingReason(fullSpeed: 90) == nil)
+        let average = try #require(warm.peakCoolingReason(fullSpeed: 75))
+        #expect(average.contains("CPU average") && average.contains("75.0"))
+        let hot = Snapshot(temperatures: [.cpu: 90, .gpu: 62], fans: fans, hottestKeys: [.gpu: "Tg04"],
+                           peaks: [.cpu: 95, .gpu: 100])
+        let extreme = try #require(hot.peakCoolingReason(fullSpeed: 90))
+        #expect(extreme.contains("GPU") && extreme.contains("Tg04") && extreme.contains("100.0"))
+        #expect(hot.peakCoolingReason(fullSpeed: 45) == nil)
+        let invalid = Snapshot(temperatures: hot.temperatures, fans: fans, peaks: [.cpu: 80, .gpu: 100])
+        #expect(invalid.peakCoolingReason(fullSpeed: 90) == nil)
     }
 
     @Test func peakBlocksLearning() throws {
@@ -408,8 +438,6 @@ struct ControllerTests {
         let warm = Snapshot(temperatures: [.cpu: 46, .gpu: 35], fans: fans, peaks: [.cpu: 51, .gpu: 35])
         _ = try controller.step(snapshot: warm, settings: settings, now: 0)
         #expect(try controller.step(snapshot: warm, settings: settings, now: 2).baseline == 40)
-
-        #expect(warm.peakCoolingReason(fullSpeed: 90) == nil)
     }
 
     @Test func untrustworthyPeaksFailClosed() {
@@ -436,157 +464,108 @@ struct ControllerTests {
         return reading
     }
 
-    @Test func briefCompanionSpikeDoesNotSurgeOnTheWayDown() throws {
+    @Test func repeatedBriefPeaksDoNotSurgeOnTheWayUpOrDown() throws {
         let custom = Settings(sensor: .cpu, target: 68, fullSpeed: 90)
         var controller = Controller()
         var result = try controller.step(snapshot: hotspot(80), settings: custom, now: 0)
-        // Mac14,6 Tp0g sequence. The first crossing bypasses the rise limit,
-        // then the falling peak holds that floor for at most one more poll.
-        for (time, peak, fraction) in [(0.1, 90.47, 0.4564), (2.1, 87.96, 0.4564), (4.1, 83.58, 0.3364)] {
-            result = try controller.step(snapshot: hotspot(peak, feedback: result.rpms), settings: custom, now: time)
+        // Includes the Mac14,6 Tp0g sequence, followed by larger transient spikes.
+        for (index, peak) in [90.47, 87.96, 83.58, 99.9, 90, 97, 88, 89, 89].enumerated() {
+            result = try controller.step(snapshot: hotspot(peak, feedback: result.rpms),
+                                         settings: custom, now: Double(index + 1) * 2)
             let trace = try #require(result.trace)
-            #expect(abs(result.rpms[0] - (1000 + 4000 * fraction)) < 0.001)
-            #expect(abs(result.rpms[1] - 6000 * fraction) < 0.001)
-            #expect(abs(trace.regularDemand - (0.10 + 0.90 / 22)) < 0.0001)
-            if time == 0.1 {
-                #expect(trace.cpuPrimaryPeak == 77.84 && trace.cpuPeak == 90.47)
-                #expect(trace.sustainedPeak == 80)
-                #expect(trace.fans.allSatisfy { $0.reasons == [.secondaryPeak] })
-            } else if time == 2.1 {
-                #expect(trace.sustainedPeak == 87.96)
-                #expect(abs(trace.peakFloor - fraction) < 0.0001)
-            } else {
-                #expect(trace.fans.allSatisfy { $0.reasons.contains(.fallLimited) })
+            #expect(trace.cpuPrimaryPeak == 77.84 && trace.cpuPeak == peak)
+            #expect(trace.peakFloor == 0)
+            #expect(trace.fans.allSatisfy { $0.reasons == [.aboveTarget] })
+            #expect(result.rpms.map { $0.rounded() } == [1564, 845])
+        }
+    }
+
+    @Test(arguments: Sensor.allCases)
+    func peakRampUsesLowerOfConsecutivePeaksWithinEachGroup(group: Sensor) throws {
+        let other: Sensor = group == .cpu ? .gpu : .cpu
+        var controller = Controller()
+        let initial = try controller.step(snapshot: hotspot(99, group: other), settings: settings, now: 0)
+        #expect(initial.rpms.map { $0.rounded() } == [1320, 480])
+        #expect(initial.trace?.peakFloor == 0)
+        let isolated = try controller.step(snapshot: hotspot(95, group: group), settings: settings, now: 1)
+        #expect(isolated.rpms == initial.rpms)
+        #expect(isolated.trace?.peakFloor == 0)
+        let selected = Settings(sensor: .gpu, target: 70)
+        let limited = try controller.step(snapshot: hotspot(98, group: group), settings: selected, now: 1.5)
+        #expect(limited.trace?.sustainedPeak == 95)
+        #expect(limited.trace?.peakFloor == 0.5)
+        #expect(limited.rpms.map { $0.rounded() } == [1720, 1080])
+        #expect(limited.trace?.fans.first?.reasons == [.peakRamp, .riseLimited])
+        let settled = try controller.step(snapshot: hotspot(96, group: group), settings: selected, now: 4)
+        #expect(settled.trace?.sustainedPeak == 96)
+        #expect(settled.trace?.peakFloor == 0.6)
+        #expect(settled.rpms == [3400, 3600])
+        #expect(settled.trace?.fans.first?.reasons == [.peakRamp])
+        let falling = try controller.step(snapshot: hotspot(92, group: group), settings: selected, now: 5)
+        #expect(falling.rpms == [3160, 3240])
+        #expect(falling.trace?.fans.first?.reasons == [.peakRamp, .fallLimited])
+    }
+
+    @Test(arguments: Sensor.allCases, [75.0, 90, 100])
+    func sustainedHotSpotRampIgnoresSliderAndProfile(group: Sensor, full: Double) throws {
+        let custom = Settings(sensor: .cpu, target: 70, fullSpeed: full)
+        for peak in [89.9, 90, 95] {
+            let profiled = hotspot(peak, group: group)
+            let generic = Snapshot(temperatures: profiled.temperatures, fans: fans, peaks: profiled.peaks)
+            for reading in [generic, profiled, hotspot(peak, group: group, primary: peak)] {
+                var controller = Controller()
+                let first = try controller.step(snapshot: reading, settings: custom, now: 0)
+                #expect(first.rpms.map { $0.rounded() } == [1320, 480])
+                let next = try controller.step(snapshot: reading, settings: custom, now: 3)
+                #expect(next.rpms.map { $0.rounded() } == (peak == 95 ? [3000, 3000] : [1320, 480]))
             }
         }
     }
 
-    @Test(arguments: Sensor.allCases, Sensor.allCases)
-    func anySecondHotGroupRequestsMaximum(first: Sensor, second: Sensor) throws {
-        var controller = Controller()
-        _ = try controller.step(snapshot: hotspot(80), settings: settings, now: 0)
-        let spike = try controller.step(snapshot: hotspot(90, group: first), settings: settings, now: 1)
-        #expect(spike.rpms == [2600, 2400])
-        let switched = Settings(sensor: .gpu, target: 70)
-        let next = try controller.step(snapshot: hotspot(90, group: second), settings: switched, now: 2)
-        #expect(next.rpms == [5000, 6000])
-        #expect(next.trace?.fans.first?.reasons == [.fullPeak])
-    }
-
-    @Test func secondaryPeakRespectsOtherCoolingFloors() throws {
-        var controller = Controller()
-        _ = try controller.step(snapshot: hotspot(80), settings: settings, now: 0)
-        var primary = controller
-        let hot = try primary.step(snapshot: hotspot(90, group: .gpu, primary: 89), settings: settings, now: 1)
-        #expect(hot.rpms == [4500, 5250])
-        var sustained = controller
-        _ = try sustained.step(snapshot: hotspot(89), settings: settings, now: 1)
-        #expect(try sustained.step(snapshot: hotspot(90), settings: settings, now: 2).rpms == hot.rpms)
-        _ = try controller.step(snapshot: hotspot(90), settings: settings, now: 1)
-        let next = try controller.step(snapshot: hotspot(89.5, primary: 89), settings: settings, now: 2)
-        #expect(next.rpms == hot.rpms)
-    }
-
-    @Test func secondaryFloorNeverCapsRegularDemand() throws {
-        var controller = Controller()
-        var steady = Snapshot(temperatures: [.cpu: 80, .gpu: 55], fans: fans,
-                              peaks: [.cpu: 81, .gpu: 62])
-        steady.primaryReadings = hotspot(81, primary: 81).primaryReadings
-        _ = try controller.step(snapshot: steady, settings: settings, now: 0)
-        var spike = Snapshot(temperatures: steady.temperatures, fans: fans,
-                             hottestKeys: [.cpu: "Tp0g"], peaks: [.cpu: 90, .gpu: 62])
-        spike.primaryReadings = steady.primaryReadings
-        let result = try controller.step(snapshot: spike, settings: settings, now: 2)
-        let trace = try #require(result.trace)
-        #expect(trace.peakFloor == 0.40)
-        #expect(trace.regularDemand > 0.55)
-        #expect(result.rpms[1] == trace.regularDemand * 6000)
-        #expect(trace.fans.first?.reasons == [.aboveTarget, .sustained])
-    }
-
-    @Test func immediateMaximumOnTakeoverTighterSliderOrUncertainPrimaryData() throws {
-        let spike = hotspot(90)
-        var controller = Controller()
-        #expect(try controller.step(snapshot: spike, settings: settings, now: 0).rpms == [5000, 6000])
-        controller = Controller()
-        let high = Settings(sensor: .cpu, target: 70, fullSpeed: 92)
-        _ = try controller.step(snapshot: hotspot(80), settings: high, now: 0)
-        #expect(try controller.step(snapshot: spike, settings: settings, now: 1).rpms == [5000, 6000])
-
-        for invalid: Snapshot.PrimaryReadings? in [
-            nil, .init(count: 0, peak: 62, hottestKey: "Tg0X"),
-            .init(count: 8, peak: 54, hottestKey: "Tg0X"),
-            .init(count: 8, peak: 63, hottestKey: "Tg0X"),
-            .init(count: 8, peak: 60, hottestKey: "Tg0X"),
-            .init(count: 8, peak: .nan, hottestKey: "Tg0X"),
-        ] {
-            var reading = spike
-            reading.primaryReadings?[.gpu] = invalid
-            controller = Controller()
-            _ = try controller.step(snapshot: hotspot(80), settings: settings, now: 0)
-            #expect(try controller.step(snapshot: reading, settings: settings, now: 1).rpms == [5000, 6000])
-        }
-    }
-
-    @Test func secondaryPeakRequiresAnIdentifiableProbe() throws {
-        let spike = hotspot(90)
-        for keys: [Sensor: String] in [[.gpu: "Tg0X"], [.gpu: "Tg0X", .cpu: ""]] {
-            var reading = Snapshot(temperatures: spike.temperatures, fans: fans,
-                                   hottestKeys: keys, peaks: spike.peaks)
-            reading.primaryReadings = spike.primaryReadings
-            var controller = Controller()
-            _ = try controller.step(snapshot: hotspot(80), settings: settings, now: 0)
-            #expect(try controller.step(snapshot: reading, settings: settings, now: 1).rpms == [5000, 6000])
-        }
-    }
-
-    @Test(arguments: [85.0, 90, 93, 95, 100])
-    func secondaryPeakEmergencyBoundary(full: Double) throws {
+    @Test(arguments: Sensor.allCases, [75.0, 90, 100])
+    func emergencyPeakBypassesRiseLimitRegardlessOfSlider(group: Sensor, full: Double) throws {
         let custom = Settings(sensor: .cpu, target: 70, fullSpeed: full)
         var controller = Controller()
         _ = try controller.step(snapshot: hotspot(80), settings: custom, now: 0)
-        let limit = max(full, min(full + 5, 95))
-        var below = controller
-        let warm = try below.step(snapshot: hotspot(limit - 0.5), settings: custom, now: 1)
-        #expect(warm.rpms[0] < 5000)
-        for reading in [hotspot(limit), hotspot(full, primary: full), hotspot(full, group: .gpu, primary: full)] {
-            var copy = controller
-            #expect(try copy.step(snapshot: reading, settings: custom, now: 1).rpms == [5000, 6000])
-        }
+        let below = try controller.step(snapshot: hotspot(99.99, group: group), settings: custom, now: 0.1)
+        #expect(below.rpms.map { $0.rounded() } == [1320, 480])
+        let emergency = try controller.step(snapshot: hotspot(100, group: group), settings: custom, now: 0.2)
+        #expect(emergency.rpms == [5000, 6000])
+        #expect(emergency.trace?.peakFloor == 1)
+        #expect(emergency.trace?.fans.first?.reasons == [.fullPeak])
     }
 
-    @Test func subThresholdPeaksNeedTwoReadingsButUnclassifiedFullSpeedIsImmediate() throws {
-        func load(_ peak: Double) -> Snapshot {
-            Snapshot(temperatures: [.cpu: 66, .gpu: 40], fans: fans, peaks: [.cpu: peak, .gpu: 40])
+    @Test(arguments: Sensor.allCases)
+    func otherAverageApproachesFullSpeedOverAtMostEightDegrees(selected: Sensor) throws {
+        for (full, midpoint) in [(90.0, 86.0), (75.0, 72.5)] {
+            let custom = Settings(sensor: selected, target: 70, fullSpeed: full)
+            let reading = selected == .cpu ? sample(45, gpu: midpoint) : sample(midpoint, gpu: 45)
+            var controller = Controller()
+            let first = try controller.step(snapshot: reading, settings: custom, now: 0)
+            #expect(first.rpms == [1000, 0])
+            let limited = try controller.step(snapshot: reading, settings: custom, now: 1)
+            #expect(limited.rpms == [1800, 1200])
+            #expect(limited.trace?.fans.first?.reasons == [.averageRamp, .riseLimited])
+            let hotter = selected == .cpu ? sample(45, gpu: full - 1) : sample(full - 1, gpu: 45)
+            let next = try controller.step(snapshot: hotter, settings: custom, now: 3)
+            #expect(next.rpms == [3000, 3000])
+            #expect(next.trace?.averageFloor == 0.5)
+            #expect(next.trace?.peakFloor == 0)
+            #expect(next.trace?.fans.first?.reasons == [.averageRamp])
+            let cooled = try controller.step(snapshot: sample(45), settings: custom, now: 4)
+            #expect(cooled.rpms == [2640, 2460])
+            #expect(cooled.trace?.fans.first?.reasons == [.minimum, .fallLimited])
         }
-        var controller = Controller()
-        let quiet = try controller.step(snapshot: load(77), settings: settings, now: 0)
-        let single = try controller.step(snapshot: load(89), settings: settings, now: 1)
-        #expect(single.rpms == quiet.rpms)
-        let cooled = try controller.step(snapshot: load(77), settings: settings, now: 2)
-        #expect(cooled.rpms == quiet.rpms)
-        var spike = controller
-        #expect(try spike.step(snapshot: load(90), settings: settings, now: 3).rpms == [5000, 6000])
-        #expect(try controller.step(snapshot: load(86), settings: settings, now: 3).rpms == quiet.rpms)
-        let ramp = try controller.step(snapshot: load(89), settings: settings, now: 4)
-        #expect(ramp.rpms == [3000, 3000])
-        #expect(ramp.trace?.sustainedPeak == 86)
-        #expect(ramp.trace?.peakFloor == 0.5)
-        #expect(ramp.trace?.fans.first?.reasons == [.peakRamp])
-        #expect(try controller.step(snapshot: load(89), settings: settings, now: 5).rpms == [4500, 5250])
-        // The first sample on a hot launch should already protect the other group.
-        var first = Controller()
-        #expect(try first.step(snapshot: sample(30, gpu: 86), settings: settings, now: 0).rpms == [3000, 3000])
     }
 
     @Test(arguments: [75.0, 90, 100])
-    func peakSpikesCoolImmediatelyThenReturnToTarget(fullSpeed: Double) throws {
+    func extremePeaksCoolImmediatelyThenReturnToTarget(fullSpeed: Double) throws {
         let custom = Settings(sensor: .cpu, target: 70, fullSpeed: fullSpeed)
         var controller = Controller()
         let quiet = try controller.step(snapshot: sample(70), settings: custom, now: 0)
         #expect(quiet.rpms == [1400, 600])
         let spike = Snapshot(temperatures: [.cpu: 70, .gpu: 35], fans: fans,
-                             peaks: [.cpu: fullSpeed, .gpu: 35])
+                             peaks: [.cpu: 100, .gpu: 35])
         var result = try controller.step(snapshot: spike, settings: custom, now: 0.1)
         #expect(result.rpms == [5000, 6000])
         for tick in 1...8 {
@@ -605,14 +584,14 @@ struct ControllerTests {
         #expect(try controller.step(snapshot: cool, settings: settings, now: 1).rpms == [5000, 6000])
     }
 
-    @Test func recordedCPUPeaksMaintainMaximumCoolingForBothSensorSelections() throws {
-        // Paired group maxima from five read-only host sweeps, two seconds apart.
-        let peaks = [(103.35, 77.57), (98.32, 75.33), (90.68, 72.89), (93.83, 71.88), (106.24, 76.18)]
+    @Test func sustainedHotCPUAveragesMaintainMaximumCoolingForBothSensorSelections() throws {
+        // Use these recorded maxima as a worst case where the whole group runs that hot.
+        let averages = [(103.35, 77.57), (98.32, 75.33), (90.68, 72.89), (93.83, 71.88), (106.24, 76.18)]
         for sensor in Sensor.allCases {
             let selection = Settings(sensor: sensor, target: 70)
             var controller = Controller()
             var feedback: [Double]?
-            for (index, pair) in peaks.enumerated() {
+            for (index, pair) in averages.enumerated() {
                 let snapshot = sample(pair.0, gpu: pair.1, feedback: feedback)
                 let result = try controller.step(snapshot: snapshot, settings: selection, now: Double(index * 2))
                 #expect(result.rpms == [5000, 6000])

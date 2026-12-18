@@ -92,7 +92,7 @@ struct TemperatureSlider: View {
             Text("\(value(handle), specifier: "%.0f") °C").monospacedDigit().bold()
         }
         .help(handle == .target ? "Aim for this average on the selected sensor."
-              : "Run fans at maximum speed when a CPU or GPU peak reaches this temperature.")
+              : "Run fans at maximum speed when the CPU or GPU average reaches this temperature. A single monitored probe also triggers full speed at \(Int(Controller.peakOverride)) °C.")
     }
 
     private func thumb(_ handle: Handle) -> some View {

@@ -44,6 +44,26 @@ extension NSXPCConnection: HelperLink {
     }
 }
 
+private extension Decision {
+    var maximumCoolingReason: String? {
+        guard let trace, !trace.fans.isEmpty, rpms == trace.fans.map(\.maximumRPM) else { return nil }
+        // Older helpers used fullPeak for lower, configurable thresholds.
+        // Confirm both the rule and its readings before attributing a command.
+        if trace.fans.allSatisfy({ $0.reasons.contains(.fullPeak) }) {
+            let peak = max(trace.cpuPeak, trace.gpuPeak)
+            guard peak >= Controller.peakOverride else { return nil }
+            let cpu = trace.cpuPeak >= trace.gpuPeak
+            let key = (cpu ? trace.cpuHottestKey : trace.gpuHottestKey).map { " (\($0))" } ?? ""
+            return "\(cpu ? "CPU" : "GPU") peak\(key) at \(String(format: "%.1f", peak)) °C. Maximum cooling."
+        }
+        let mean = max(trace.cpuMean, trace.gpuMean)
+        guard trace.fans.allSatisfy({ $0.reasons.contains(.fullAverage) }),
+              mean >= trace.settings.fullSpeed else { return nil }
+        let group = trace.cpuMean >= trace.gpuMean ? "CPU" : "GPU"
+        return "\(group) average at \(String(format: "%.1f", mean)) °C. Maximum cooling."
+    }
+}
+
 @MainActor @Observable final class Monitor {
     private static let log = Logger(subsystem: FanatoID.app, category: "cooling")
     let demo: Bool
@@ -100,11 +120,8 @@ extension NSXPCConnection: HelperLink {
         if waitingForFans {
             return "macOS controls cooling until all fans report Auto. They may stay idle even above your target."
         }
-        // A new peak can arrive while the previous fan target is still active.
-        // Report maximum cooling only once the helper has confirmed it.
-        guard let sample, let decision = state.decision,
-              decision.rpms == sample.fans.map(\.maximum) else { return nil }
-        return sample.peakCoolingReason(fullSpeed: settings.fullSpeed)
+        // The app's readings and settings can both change during a helper call.
+        return state.decision?.maximumCoolingReason
     }
     let diagnosticsReader = DiagnosticsReader()
     // Only offer manual-mode advice for scans wholly outside a Fanato session.
