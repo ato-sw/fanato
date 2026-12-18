@@ -10,6 +10,7 @@ private final class Fake: SessionHardware {
     var rpm = 2200.0
     var restores = 0
     var writes = 0
+    var applied: [Double]?
     var failRestore = false
     var failWrite = false
     var delay = 0.0
@@ -32,11 +33,13 @@ private final class Fake: SessionHardware {
     func apply(_ rpms: [Double]) throws {
         writes += 1
         if failWrite { throw ControlError.invalidInput }
+        applied = rpms
     }
     func restore() throws {
         restores += 1
         duringRestore?()
         if failRestore { throw ControlError.invalidInput }
+        applied = nil
     }
     func session() -> Session {
         Session(open: { self }, now: { self.now }, safe: { !self.hot })
@@ -227,12 +230,61 @@ struct SessionTests {
         let hw = Fake(), s = hw.session()
         let a = s.connect(), b = s.connect()
         #expect(s.update(a, hw.request).decision != nil)
-        #expect(s.update(b, hw.request).error != nil)
+        s.disconnect(s.connect())
+        #expect(s.update(b, hw.request).stopReason == "busy")
+        s.disconnect(b)
         #expect(s.stop(b) == nil)
         #expect(hw.restores == 1)
+        hw.now += 2
+        #expect(s.update(a, hw.request).decision != nil)
         #expect(s.stop(a) == nil)
         #expect(hw.restores == 2)
         #expect(s.update(a, hw.request).error != nil)
+        #expect(s.update(s.connect(), hw.request).decision != nil)
+    }
+
+    @Test func duplicateDisconnectDoesNotReleaseAgain() {
+        let hw = Fake(), s = hw.session(), owner = s.connect()
+        #expect(s.update(owner, hw.request).decision != nil)
+        s.disconnect(owner)
+        #expect(hw.restores == 2)
+        #expect(hw.applied == nil)
+        s.disconnect(owner)
+        #expect(hw.restores == 2)
+
+        let next = s.connect()
+        #expect(s.update(next, hw.request).decision != nil)
+        s.disconnect(owner)
+        #expect(hw.restores == 2)
+        #expect(hw.applied != nil)
+    }
+
+    @Test func failedDisconnectRestorationRetriesUntilSuccess() {
+        let hw = Fake()
+        var faults = 0
+        var stops: [Session.StopReason] = []
+        let s = Session(open: { hw }, now: { hw.now }, safe: { true },
+                        fault: { _ in faults += 1 }, event: { event in
+            if case .stopped(let reason) = event { stops.append(reason) }
+        })
+        let owner = s.connect()
+        #expect(s.update(owner, hw.request).decision != nil)
+        hw.failRestore = true
+        s.disconnect(owner)
+        #expect(hw.restores == 2)
+        #expect(hw.applied != nil)
+        #expect(faults == 1)
+        s.tick()
+        #expect(hw.restores == 3)
+        #expect(hw.applied != nil)
+        hw.failRestore = false
+        s.tick()
+        #expect(hw.restores == 4)
+        #expect(hw.applied == nil)
+        s.tick()
+        #expect(hw.restores == 4)
+        #expect(faults == 1)
+        #expect(stops == [.recovery])
         #expect(s.update(s.connect(), hw.request).decision != nil)
     }
 

@@ -22,7 +22,7 @@ The app consumes the request once. A fresh sample, valid settings, an authorized
 
 On Mac14,6 the firmware exposes several strongly correlated readings per area. Fanato selects the channel that matched the firmware's `ftP*`, `ftE*` or `ftG*` index on this machine. The performance probes form two banks of eight, alongside an efficiency probe. Average the eight primary values in each active performance bank, then average those bank means and the efficiency reading with equal weight. This estimates the contribution of the three four-core groups. The GPU uses the mean of eight primary probes. Companion readings, auxiliary CPU probes and the CPU peak channel `TCMz` can raise the peak without changing the average.
 
-These labels describe observed channels. The firmware index does not establish a one-to-one mapping to individual cores. See [iSMC's sensor research](https://github.com/dkorunic/iSMC/blob/master/CLAUDE.md) and our [hardware observations](hardware-validation.md). Only the verified model identifier selects this layout. Other models use the arithmetic mean of live keys from the generic candidate list for each group.
+These labels describe observed channels. The firmware index does not establish a one-to-one mapping to individual cores. See [iSMC's sensor research](https://github.com/dkorunic/iSMC/blob/master/CLAUDE.md) and our [hardware observations](hardware-notes.md#m2-max-sensor-selection). Only the verified model identifier selects this layout. Other models use the arithmetic mean of live keys from the generic candidate list for each group.
 
 ## How a reading becomes an RPM
 
@@ -48,6 +48,8 @@ When both groups have reliable primary readings, a secondary probe can cross the
 The menu shows measured RPM. The requested speed appears in Diagnostics. Spin-up takes time, so they can differ even when a command succeeds.
 
 ## Reading a cooling log
+
+Turn on **Diagnostics → Log cooling data** to record sessions in `~/Library/Logs/Fanato/`. Fanato retains the current file and up to two previous files, rotating at 16 MiB. The files stay on this Mac. Turn logging off before deleting them. Review timestamps and workload details before sharing a log. macOS system logs can still contain session events, sensor errors and some readings when file logging is off.
 
 Each line in `cooling.jsonl` is a JSON object. For a long run, read the rotated files in chronological order beginning with `cooling.2.jsonl`, then `cooling.1.jsonl`, then the current file. Group decisions by session and split the comparison at settings changes. Use timestamps to match an audible event and elapsed time to measure how long it lasted. Missing samples are gaps in the evidence.
 

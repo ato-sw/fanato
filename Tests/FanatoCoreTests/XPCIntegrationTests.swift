@@ -5,6 +5,7 @@ import XCTest
 private final class FakeHardware: SessionHardware {
     var applied: [Double]?
     var failRestore = false
+    var restores = 0
 
     func snapshot() throws -> Snapshot {
         Snapshot(temperatures: [.cpu: 45, .gpu: 60],
@@ -16,39 +17,52 @@ private final class FakeHardware: SessionHardware {
     func apply(_ rpms: [Double]) throws { applied = rpms }
 
     func restore() throws {
+        restores += 1
         if failRestore { throw ControlError.invalidInput }
         applied = nil
     }
 }
 
 final class XPCIntegrationTests: XCTestCase {
+    private enum Ending { case stop, failedStop, disconnect }
+
     func testUpdateAndStop() throws {
-        try roundTrip(failRestore: false)
+        try roundTrip()
     }
 
     func testUpdateAndFailedStop() throws {
-        try roundTrip(failRestore: true)
+        try roundTrip(ending: .failedStop)
+    }
+
+    func testDisconnectWithoutStopRestoresOnce() throws {
+        try roundTrip(ending: .disconnect)
     }
 
     func testLegacySettingsRejected() throws {
-        try roundTrip(failRestore: false, version: nil)
+        try roundTrip(version: nil)
     }
 
     func testPeakOnlyVersionRejected() throws {
-        try roundTrip(failRestore: false, version: 2)
+        try roundTrip(version: 2)
     }
 
     func testFixedThresholdVersionRejected() throws {
-        try roundTrip(failRestore: false, version: 3)
+        try roundTrip(version: 3)
     }
 
     func testLegacyPeakResponseRejected() throws {
-        try roundTrip(failRestore: false, version: 4)
+        try roundTrip(version: 4)
     }
 
-    private func roundTrip(failRestore: Bool, version: Int? = CoolingRequest.currentVersion) throws {
+    private func roundTrip(ending: Ending = .stop, version: Int? = CoolingRequest.currentVersion) throws {
         let hardware = FakeHardware()
-        let service = Service(session: Session(open: { hardware }, now: { 0 }, safe: { true }))
+        let disconnected = ending == .disconnect ? expectation(description: "service observed disconnect") : nil
+        let service = Service(session: Session(open: { hardware }, now: { 0 }, safe: { true }, event: { event in
+            guard let disconnected, case .stopped(let reason) = event else { return }
+            XCTAssertEqual(reason, .disconnect)
+            disconnected.fulfill()
+        }))
+        let startupRestores = hardware.restores
         let listener = NSXPCListener.anonymous()
         listener.delegate = service
         listener.resume()
@@ -57,7 +71,7 @@ final class XPCIntegrationTests: XCTestCase {
         let connection = NSXPCConnection(listenerEndpoint: listener.endpoint)
         connection.remoteObjectInterface = NSXPCInterface(with: FanatoXPC.self)
         connection.resume()
-        defer { connection.invalidate() }
+        defer { if disconnected == nil { connection.invalidate() } }
 
         let proxy = try XCTUnwrap(connection.remoteObjectProxyWithErrorHandler { error in
             XCTFail("XPC transport failed: \(error)")
@@ -98,12 +112,23 @@ final class XPCIntegrationTests: XCTestCase {
         wait(for: [updated], timeout: 5)
         service.access { _ in
             XCTAssertEqual(hardware.applied, legacy ? nil : [5000])
-            hardware.failRestore = failRestore
+            XCTAssertEqual(hardware.restores, startupRestores)
+            hardware.failRestore = ending == .failedStop
+        }
+
+        if let disconnected {
+            connection.invalidate()
+            wait(for: [disconnected], timeout: 5)
+            service.access { _ in
+                XCTAssertNil(hardware.applied)
+                XCTAssertEqual(hardware.restores, startupRestores + 1)
+            }
+            return
         }
 
         let stopped = expectation(description: "stop reply")
         proxy.stop { error in
-            if failRestore {
+            if ending == .failedStop {
                 XCTAssertEqual(error, "Cannot confirm automatic fan control. Retrying recovery.")
             } else {
                 XCTAssertNil(error)
@@ -112,7 +137,7 @@ final class XPCIntegrationTests: XCTestCase {
         }
         wait(for: [stopped], timeout: 5)
         service.access { _ in
-            XCTAssertEqual(hardware.applied, failRestore ? [5000] : nil)
+            XCTAssertEqual(hardware.applied, ending == .failedStop ? [5000] : nil)
         }
     }
 }

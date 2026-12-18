@@ -1042,9 +1042,16 @@ struct SMCTests {
         #expect(throws: (any Error).self) { try hardware.restore() }
         #expect(hardware.managed == [0])
         #expect(fake.journal.last == [0])
+        #expect(fake.keys["F0Md"] == .byte(1))
         #expect(fake.keys["F1md"] == .byte(0))
+        // Another utility takes the released fan before recovery retries.
+        fake.keys["F1md"] = .byte(1)
+        fake.writes.removeAll()
         fake.ignore = nil
         try hardware.restore()
+        #expect(fake.writes == ["F0Md"])
+        #expect(fake.keys["F0Md"] == .byte(0))
+        #expect(fake.keys["F1md"] == .byte(1))
         #expect(fake.journal.last == [])
     }
 
@@ -1115,9 +1122,13 @@ struct SMCTests {
         fake.fail = "F1md"
         #expect(throws: (any Error).self) { try hardware.restore() }
         #expect(hardware.managed == [1])
+        #expect(fake.journal.last == [1])
+        #expect(fake.keys["F1md"] == .byte(1))
         fake.fail = nil
         try hardware.restore()
         #expect(fake.keys["F0Md"] == .byte(1))
+        #expect(fake.keys["F1md"] == .byte(0))
+        #expect(fake.journal.last == [])
         #expect(hardware.managed.isEmpty)
     }
 

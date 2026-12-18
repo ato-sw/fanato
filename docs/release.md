@@ -79,4 +79,8 @@ xcrun stapler validate /Applications/Fanato.app
 spctl --assess --type execute --verbose /Applications/Fanato.app
 ```
 
-Confirm the Developer ID Application authority and `TeamIdentifier=99PB6Z8PHR`. Launch Fanato from Applications and verify monitoring with adaptive cooling off. Stop if a check fails or macOS blocks the app. Complete [supervised hardware validation](hardware-validation.md) before enabling control for general use or shipping. Review the draft notes, record which models were tested and publish manually when ready.
+Confirm the Developer ID Application authority and `TeamIdentifier=99PB6Z8PHR`. Launch Fanato from Applications and verify monitoring with adaptive cooling off. Stop if a check fails or macOS blocks the app. Record results from the [hardware test checklist](hardware-validation.md) before publishing. Review the draft notes, record which models were tested and publish manually when ready.
+
+## Updating or removing Fanato
+
+Turn off Adaptive cooling, check that every fan has returned to Auto in Diagnostics and quit. The helper remains registered after you quit. To remove the app, disable its background item under System Settings → General → Login Items & Extensions before moving Fanato to the Trash. If an older helper remains active after an update, leave cooling off and restart the Mac before trying again.
