@@ -107,6 +107,7 @@ struct DiagnosticsPanel: View {
     @State private var failure: String?
     @State private var query = ""
     @State private var copied = false
+    @State private var retried = false
     @State private var finderError: String?
 
     init(model: Monitor) {
@@ -125,13 +126,30 @@ struct DiagnosticsPanel: View {
                 Button(copied ? "Copied" : "Copy all", systemImage: copied ? "checkmark" : "doc.on.doc") {
                     NSPasteboard.general.clearContents()
                     copied = NSPasteboard.general.setString(report, forType: .string)
-                }.buttonStyle(.borderless).disabled(data == nil && failure == nil)
+                }.buttonStyle(.borderless)
+                    .disabled(data == nil && failure == nil && model.signature.warning == nil)
             }
             logging
             TextField("Filter by name, key, group or status", text: $query)
                 .textFieldStyle(.roundedBorder)
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 8) {
+                    if query.isEmpty {
+                        Text(appReport).textSelection(.enabled)
+                        if model.signature.warning != nil {
+                            HStack {
+                                Button("Retry verification") {
+                                    model.retryVerification()
+                                    retried = true
+                                    copied = false
+                                }
+                                if retried { Text("Still unverified").foregroundStyle(.secondary) }
+                            }
+                            Text("If verification fails, quit Fanato. Drag a fresh copy to Applications, eject the disk image and reopen Fanato from Applications.")
+                            Link("Download the official release", destination: URL(string: "https://github.com/ato-sw/fanato/releases/latest")!)
+                        }
+                        Divider()
+                    }
                     if let error = model.error { Text(error).foregroundStyle(.red) }
                     if let obstacle = model.notice { Text(obstacle) }
                     if let failure { Text(failure).foregroundStyle(.red) }
@@ -303,8 +321,18 @@ struct DiagnosticsPanel: View {
         }
     }
 
-    private var report: String {
-        var lines = ["Fanato diagnostics", model.error, model.notice, failure].compactMap { $0 }
+    private var appReport: String {
+        guard !model.demo else { return model.signature.report }
+        let updates = model.updates
+        return """
+        Fanato \(updates.currentVersion) (\(updates.currentBuild)) · \(model.location.rawValue)
+        macOS \(ProcessInfo.processInfo.operatingSystemVersionString)
+        \(model.signature.report)
+        """
+    }
+
+    var report: String {
+        var lines = ["Fanato diagnostics", appReport, model.error, model.notice, failure].compactMap { $0 }
         if let data {
             lines.append(summary(data))
             lines.append(explanation(data))

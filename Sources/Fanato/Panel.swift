@@ -63,7 +63,7 @@ struct Panel: View {
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }.toggleStyle(.switch).tint(coral)
                     .help("Quitting returns fan control to macOS. Leave this on to resume after a clean quit. Cooling won’t resume if GPU readings are unavailable when you quit.")
-                    .disabled(!model.state.enabled && !model.resumePending && ((!model.demo && (!model.signed || model.status != .enabled)) ||
+                    .disabled(!model.state.enabled && !model.resumePending && ((!model.demo && (!model.canUseHelper || model.status != .enabled)) ||
                               !model.canRequestCooling || model.stopping))
                 if let error = model.error {
                     Text(error).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
@@ -71,14 +71,15 @@ struct Panel: View {
                 if let message = model.notice {
                     Text(message).font(.callout).fixedSize(horizontal: false, vertical: true)
                 }
-                if !model.demo && model.canRequestCooling {
-                    if !model.signed {
-                        Text("Monitoring only. Cooling requires an Ato-signed build.")
-                            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    } else if model.status != .enabled {
-                        Button(model.status == .requiresApproval ? "Approve helper in System Settings…" : "Install cooling helper…") {
-                            model.register()
-                        }
+                if let advice = model.installationAdvice {
+                    Text(advice)
+                        .font(.callout).fixedSize(horizontal: false, vertical: true)
+                } else if let warning = model.signature.warning {
+                    Text(warning + " Open Diagnostics to retry.")
+                        .font(.callout).fixedSize(horizontal: false, vertical: true)
+                } else if model.canUseHelper && model.canRequestCooling && model.status != .enabled {
+                    Button(model.status == .requiresApproval ? "Approve helper in System Settings…" : "Install cooling helper…") {
+                        model.register()
                     }
                 }
             }

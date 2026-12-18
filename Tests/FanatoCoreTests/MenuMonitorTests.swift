@@ -1,4 +1,5 @@
 import Foundation
+import Security
 @testable import FanatoCore
 import Testing
 @testable import Fanato
@@ -102,6 +103,106 @@ import Testing
         let settings = Settings(sensor: .cpu, target: 68, fullSpeed: 90)
         store.set(try JSONEncoder().encode(settings), forKey: "settings")
         store.set(true, forKey: "resumeAdaptiveCooling")
+    }
+}
+
+@Test @MainActor func signatureFailureBlocksCoolingAndRetryDoesNotResume() async throws {
+    let prefs = try RelaunchPreferences()
+    defer { prefs.clear() }
+    try prefs.arm()
+    // A different team fails the Ato requirement. It isn't necessarily unsigned.
+    var results: [SignatureCheck] = [.failed(.checkValidity, errSecCSReqFailed),
+                                     .failed(.checkValidity, errSecCSUnsigned), .verified]
+    let model = Monitor(demo: false, preferences: prefs.store, location: .applications,
+                        checkSignature: { results.removeFirst() })
+    let panel = DiagnosticsPanel(model: model)
+    #expect(!model.signed && !model.resumePending && !prefs.armed)
+    #expect(panel.report.contains("SecCodeCheckValidity · OSStatus -67050"))
+    #expect(!panel.report.contains("unsigned"))
+    #expect(panel.report.contains("Fanato \(model.updates.currentVersion) (\(model.updates.currentBuild))"))
+    #expect(panel.report.contains("macOS \(ProcessInfo.processInfo.operatingSystemVersionString)"))
+    #expect(!panel.report.contains(Bundle.main.bundlePath))
+    await model.readSample { thermalSample(67) }
+    model.start()
+    #expect(!model.state.enabled)
+    model.retryVerification()
+    #expect(!model.signed)
+    #expect(panel.report.contains("unsigned"))
+    #expect(panel.report.contains("SecCodeCheckValidity · OSStatus -67062"))
+    model.retryVerification()
+    #expect(model.signed)
+    #expect(panel.report.contains("Ato signature verified"))
+    #expect(!panel.report.contains("OSStatus"))
+    #expect(!model.state.enabled && !model.resumePending && !prefs.armed)
+    model.retryVerification()
+    #expect(results.isEmpty)
+}
+
+@Test @MainActor func signatureDiagnosticsKeepStagesAndSkipDemo() {
+    #expect(SignatureCheck.failed(.copySelf, -1).report.contains("SecCodeCopySelf · OSStatus -1"))
+    #expect(SignatureCheck.failed(.createRequirement, -2).report.contains("SecRequirementCreateWithString · OSStatus -2"))
+    let demo = Monitor(demo: true, location: .readOnly, checkSignature: {
+        Issue.record("Demo must not verify the running app")
+        return .verified
+    })
+    demo.retryVerification()
+    #expect(!demo.signed && demo.signature == .demo)
+    #expect(!demo.location.needsInstallation)
+}
+
+@Test func appLocationDetectsReadOnlyVolumesAndTranslocation() {
+    let drive = URL(fileURLWithPath: "/Volumes/Personal/Fanato.app")
+    let temporary = URL(fileURLWithPath: "/private/var/folders/abc/AppTranslocation/\(UUID())/d/Fanato.app")
+    #expect(AppLocation(bundle: drive, readOnly: true) == .readOnly)
+    #expect(AppLocation(bundle: drive, readOnly: false) == .other)
+    #expect(AppLocation(bundle: temporary, readOnly: false) == .translocated)
+    #expect(AppLocation(bundle: temporary, readOnly: true) == .translocated)
+    #expect(AppLocation(bundle: URL(fileURLWithPath: "/Applications/Fanato.app"), readOnly: false) == .applications)
+    #expect(AppLocation(bundle: URL(fileURLWithPath: "/Users/somebody/Downloads/Fanato.app"), readOnly: false) == .other)
+    #expect(AppLocation(bundle: URL(fileURLWithPath: "/Volumes/AppTranslocation/Fanato.app"), readOnly: false) == .other)
+}
+
+@Test func appLocationFallsBackToStatfsAndProtectsUnknownMountedVolumes() {
+    let drive = URL(fileURLWithPath: "/Volumes/Personal/Fanato.app")
+    let writable = AppLocation(bundle: drive, readOnly: nil) { _ in false }
+    let readOnly = AppLocation(bundle: drive, readOnly: nil) { _ in true }
+    let unknown = AppLocation(bundle: drive, readOnly: nil) { _ in nil }
+    #expect(!writable.needsInstallation)
+    #expect(readOnly == .readOnly)
+    #expect(unknown == .unknownVolume && unknown.needsInstallation)
+    #expect(AppLocation(bundle: URL(fileURLWithPath: "/Applications/Fanato.app"), readOnly: nil,
+                        fallback: { _ in nil }) == .applications)
+}
+
+@Test @MainActor func temporaryAppLocationNeverRecommendsInstallingAnUnverifiedCopy() throws {
+    var results: [SignatureCheck] = [.failed(.checkValidity, errSecCSReqFailed), .verified]
+    let model = Monitor(demo: false, location: .readOnly, checkSignature: { results.removeFirst() })
+    let warning = try #require(model.installationAdvice)
+    #expect(warning.contains("Don’t install this copy"))
+    #expect(warning.contains("official link"))
+    #expect(!warning.contains("drag"))
+    model.retryVerification()
+    #expect(model.installationAdvice?.contains("Applications") == true)
+    #expect(!model.canUseHelper)
+}
+
+@Test @MainActor func temporaryAppLocationOnlyMonitorsAndPreservesInstalledPreferences() async throws {
+    let prefs = try RelaunchPreferences()
+    defer { prefs.clear() }
+    try prefs.arm()
+    for location in [AppLocation.readOnly, .translocated, .unknownVolume] {
+        let model = Monitor(demo: false, preferences: prefs.store, location: location, checkSignature: { .verified })
+        #expect(model.location.needsInstallation && model.signed && !model.canUseHelper)
+        #expect(!model.resumePending && model.updates.isDemo && !model.updates.canInstall)
+        #expect(DiagnosticsPanel(model: model).report.contains(location.rawValue))
+        await model.readSample { thermalSample(67) }
+        #expect(model.sample != nil && !model.canRequestCooling)
+        model.start()
+        #expect(!model.state.enabled)
+        model.showTemperature = true
+        model.beginQuit()
+        model.willTerminate()
+        #expect(prefs.armed && !prefs.store.bool(forKey: "showTemperature"))
     }
 }
 

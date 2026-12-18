@@ -12,6 +12,8 @@ Requires **Apple silicon and macOS 27 or later**. Fanless Macs are limited to te
 
 [Download the latest release](https://github.com/ato-sw/fanato/releases/latest) and open the signed DMG. Drag Fanato to Applications, eject the disk image and launch Fanato from Applications.
 
+If you open Fanato from the disk image, choose **Quit Fanato** and install it first. **Continue Monitoring** lets you view readings from the disk image without changing your saved settings. If Fanato can’t verify its signature, [check your copy](docs/reporting-issues.md#if-fanato-cant-verify-the-app) before you install it.
+
 Fanato starts in monitoring mode. Click the menu bar icon and choose **CPU** or **GPU**. Select **Show temperature in menu bar** to keep the average visible when you close the panel. Monitoring needs no helper.
 
 ## Adaptive cooling

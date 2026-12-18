@@ -1,4 +1,5 @@
 import AtoUpdates
+import Darwin
 import FanatoCore
 import OSLog
 import ServiceManagement
@@ -65,10 +66,83 @@ private extension Decision {
     }
 }
 
+enum AppLocation: String {
+    case applications = "Applications"
+    case readOnly = "Read-only volume (possible disk image)"
+    case unknownVolume = "Mounted volume (access unknown)"
+    case translocated = "Translocated"
+    case other = "Other"
+
+    var needsInstallation: Bool { self == .readOnly || self == .translocated || self == .unknownVolume }
+
+    static func current() -> Self {
+        let bundle = Bundle.main.bundleURL
+        let values = try? bundle.resourceValues(forKeys: [.volumeIsReadOnlyKey])
+        return Self(bundle: bundle, readOnly: values?.volumeIsReadOnly)
+    }
+
+    private static func volumeReadOnly(_ bundle: URL) -> Bool? {
+        var info = statfs()
+        guard statfs(bundle.path, &info) == 0 else { return nil }
+        return info.f_flags & UInt32(MNT_RDONLY) != 0
+    }
+
+    // Keep only the category. A writable external drive can also be under /Volumes.
+    init(bundle: URL, readOnly: Bool?, fallback: (URL) -> Bool? = AppLocation.volumeReadOnly) {
+        let path = bundle.pathComponents
+        if let index = path.lastIndex(of: "AppTranslocation"),
+           path.count > index + 3, UUID(uuidString: path[index + 1]) != nil, path[index + 2] == "d" {
+            self = .translocated
+            return
+        }
+        let volumeReadOnly = readOnly ?? fallback(bundle)
+        if volumeReadOnly == true { self = .readOnly }
+        else if volumeReadOnly == nil && path.starts(with: ["/", "Volumes"]) { self = .unknownVolume }
+        else { self = path.starts(with: ["/", "Applications"]) ? .applications : .other }
+    }
+}
+
+enum SignatureCheck: Equatable {
+    enum Stage: String {
+        case copySelf = "SecCodeCopySelf"
+        case createRequirement = "SecRequirementCreateWithString"
+        case checkValidity = "SecCodeCheckValidity"
+    }
+
+    case demo, verified
+    case failed(Stage, OSStatus)
+
+    var warning: String? {
+        guard case .failed(_, let status) = self else { return nil }
+        return status == errSecCSUnsigned ? "This copy of Fanato is unsigned."
+            : "Fanato couldn’t verify its Ato signature."
+    }
+
+    var report: String {
+        switch self {
+        case .demo: "Signature check skipped in demo mode"
+        case .verified: "Ato signature verified"
+        case .failed(let stage, let status):
+            "\(warning ?? "")\n\(stage.rawValue) · OSStatus \(status)"
+        }
+    }
+}
+
 @MainActor @Observable final class Monitor {
     private static let log = Logger(subsystem: FanatoID.app, category: "cooling")
     let demo: Bool
-    let signed: Bool
+    let location: AppLocation
+    private let checkSignature: @MainActor () -> SignatureCheck
+    private(set) var signature: SignatureCheck
+    var signed: Bool { signature == .verified }
+    var canUseHelper: Bool { signed && !location.needsInstallation }
+    var installationAdvice: String? {
+        guard location.needsInstallation else { return nil }
+        if let warning = signature.warning {
+            return warning + " Don’t install this copy. Download a fresh release from the official link in Diagnostics."
+        }
+        return "Quit Fanato, drag it to the Applications folder in Finder, eject the disk image if mounted, then open Fanato from Applications."
+    }
     @ObservationIgnored private(set) lazy var updates: UpdateModel = {
         let owner = "ato-sw", repository = "fanato"
         let installer = SparkleInstaller(
@@ -79,7 +153,8 @@ private extension Decision {
             },
             relaunchCancelled: { [weak self] in self?.cancelUpdateRestart() }
         )
-        return UpdateModel(owner: owner, repository: repository, installer: installer, isDemo: demo)
+        return UpdateModel(owner: owner, repository: repository, installer: installer,
+                           isDemo: demo || location.needsInstallation)
     }()
     private let preferences: UserDefaults?
     let coolingLog: CoolingLog?
@@ -120,7 +195,7 @@ private extension Decision {
     private(set) var blocker: String?
     private var idleWithInactiveGPU = false
     var canRequestCooling: Bool {
-        (sample != nil && blocker == nil) || idleWithInactiveGPU
+        !location.needsInstallation && ((sample != nil && blocker == nil) || idleWithInactiveGPU)
     }
     var notice: String? {
         if waitingForGPU {
@@ -183,6 +258,8 @@ private extension Decision {
     init(demo: Bool, helperTimeout: Duration = .seconds(5), readTimeout: Duration = .seconds(2),
          preferences: UserDefaults? = nil, coolingLog: CoolingLog? = nil,
          demoLink: (@MainActor () -> HelperLink)? = nil,
+         location: AppLocation? = nil,
+         checkSignature: @escaping @MainActor () -> SignatureCheck = Monitor.verifySignature,
          now: @escaping @MainActor () -> ContinuousClock.Instant = { .now },
          waitingForFanWake: (@MainActor () async throws -> Bool)? = nil,
          read: (@MainActor () async throws -> Snapshot?)? = nil) {
@@ -197,10 +274,14 @@ private extension Decision {
         self.readTimeout = readTimeout
         self.now = now
         self.demo = demo
-        signed = !demo && Self.validSignature()
-        let store = preferences ?? (demo ? nil : UserDefaults.standard)
+        let launchLocation: AppLocation = demo ? .other : (location ?? .current())
+        self.location = launchLocation
+        self.checkSignature = checkSignature
+        signature = demo ? .demo : checkSignature()
+        // A temporary copy must not consume the installed app's saved cooling session.
+        let store = launchLocation.needsInstallation ? nil : (preferences ?? (demo ? nil : UserDefaults.standard))
         self.preferences = store
-        let writer = coolingLog ?? (demo ? nil : CoolingLog())
+        let writer = launchLocation.needsInstallation ? nil : (coolingLog ?? (demo ? nil : CoolingLog()))
         self.coolingLog = writer
         logCoolingData = writer != nil && store?.bool(forKey: "logCoolingData") == true
         let saved = store?.data(forKey: "settings")
@@ -230,7 +311,7 @@ private extension Decision {
     }
 
     private var canRelaunch: Bool {
-        demo ? (demoLink != nil && preferences != nil) : (signed && service.status == .enabled)
+        demo ? (demoLink != nil && preferences != nil) : (canUseHelper && service.status == .enabled)
     }
 
     // A second copy may take over while this one drains logs after handoff.
@@ -277,14 +358,22 @@ private extension Decision {
         "anchor apple generic and identifier \"\(id)\" and certificate leaf[subject.OU] = \"\(FanatoID.team)\""
     }
 
-    private static func validSignature() -> Bool {
+    private static func verifySignature() -> SignatureCheck {
         var code: SecCode?
         var requirement: SecRequirement?
         let rule = Self.requirement(FanatoID.app) as CFString
-        guard SecCodeCopySelf([], &code) == errSecSuccess, let code,
-              SecRequirementCreateWithString(rule, [], &requirement) == errSecSuccess,
-              let requirement else { return false }
-        return SecCodeCheckValidity(code, [], requirement) == errSecSuccess
+        let copy = SecCodeCopySelf([], &code)
+        guard copy == errSecSuccess, let code else { return .failed(.copySelf, copy) }
+        let create = SecRequirementCreateWithString(rule, [], &requirement)
+        guard create == errSecSuccess, let requirement else { return .failed(.createRequirement, create) }
+        let validity = SecCodeCheckValidity(code, [], requirement)
+        return validity == errSecSuccess ? .verified : .failed(.checkValidity, validity)
+    }
+
+    func retryVerification() {
+        guard !demo, !quitting, case .failed = signature else { return }
+        signature = checkSignature()
+        if canUseHelper { status = service.status }
     }
 
     func resume() {
@@ -355,7 +444,7 @@ private extension Decision {
         blocker = hot && inactiveGPU ? Session.pressureMessage :
             readFailure?.localizedDescription ?? MenuState.blocker(reading, hot: hot)
         idleWithInactiveGPU = inactiveGPU && !hot && !uncertain && (try? wake?.get()) == true
-        if signed { status = service.status }
+        if canUseHelper { status = service.status }
         if resumePending {
             relaunch = .restoring
             state.start()
@@ -487,7 +576,7 @@ private extension Decision {
     }
 
     func register() {
-        guard signed, !demo else { return }
+        guard canUseHelper, !demo else { return }
         error = nil
         if service.status == .requiresApproval {
             SMAppService.openSystemSettingsLoginItems()
@@ -500,7 +589,7 @@ private extension Decision {
 
     func start() {
         guard !quitting, !stopping, !state.enabled, !resumePending else { return }
-        guard demo || (signed && service.status == .enabled), canRequestCooling else {
+        guard demo || (canUseHelper && service.status == .enabled), canRequestCooling else {
             clearSavedRelaunch()
             return
         }

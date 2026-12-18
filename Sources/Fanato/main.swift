@@ -17,6 +17,18 @@ import SwiftUI
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if let advice = model.installationAdvice {
+            let alert = NSAlert()
+            alert.messageText = model.signed ? "Move Fanato to Applications" : "Fanato can’t verify this copy"
+            alert.informativeText = advice + "\n\nAdaptive cooling and updates are unavailable until you open an installed, verified copy."
+            alert.addButton(withTitle: "Quit Fanato")
+            alert.addButton(withTitle: "Continue Monitoring")
+            NSApp.activate()
+            if alert.runModal() == .alertFirstButtonReturn {
+                NSApp.terminate(nil)
+                return
+            }
+        }
         if let button = item.button {
             mark.install(on: button)
             button.setAccessibilityLabel("Fanato")

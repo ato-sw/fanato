@@ -12,6 +12,22 @@ A single observation is useful. You can report a problem even if you can’t rep
 - **Which Mac?** In the Apple menu, open **About This Mac** and type the model, chip and macOS version. Include Fanato’s version and build number from the menu bar panel next to **Check Now**. On older versions, select Fanato in Finder and press **⌘I**.
 - **Which settings?** For cooling issues, include CPU or GPU, Target, Full speed and whether adaptive cooling was on. Mention any helper approval prompt or other fan utility in use.
 
+## If Fanato can’t verify the app
+
+If you see a message about the Ato signature, leave adaptive cooling off. Quit Fanato, [download the official DMG](https://github.com/ato-sw/fanato/releases/latest), drag the app to Applications, eject the disk image and open Fanato from Applications. If macOS blocks the app, stop and include the exact message in your report.
+
+If the message returns, include the verification status from Diagnostics. On version 1.0.0, you can check the running copy with these read-only Terminal commands while Fanato is open.
+
+```sh
+sw_vers -productVersion
+for pid in $(pgrep -x Fanato); do
+  codesign -dv --verbose=4 "$pid" 2>&1 | grep -E '^(Identifier|TeamIdentifier|CDHash|Signature)='
+  codesign --verify -R='anchor apple generic and identifier "software.ato.Fanato" and certificate leaf[subject.OU] = "99PB6Z8PHR"' "$pid" && echo "Running signature OK"
+done
+```
+
+The official 1.0.0 build 16 reports team `99PB6Z8PHR` and code directory hash `38ef00f15b8f7d0cf1c6b3bd5cb9e2026c8d16da`. The hash changes with each build. If you see multiple results, mention that in your report. Remove any personal paths before posting errors. These commands require no administrator privileges.
+
 ## If the fans or temperatures looked wrong
 
 1. Click Fanato in the menu bar and open **Diagnostics**. Choose **Copy all** and paste into a private text document first.
