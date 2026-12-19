@@ -11,7 +11,7 @@ struct CoolingLogEntry: Encodable, Sendable {
     }
 
     enum Reason: String, Encodable, Sendable {
-        case user, sleep, quit, relaunch, lost, timeout, invalidReply, helperUnavailable, helperRejected
+        case user, sleep, quit, relaunch, reconnect, lost, timeout, invalidReply, helperUnavailable, helperRejected
         case sensor, conflict, handoffUnconfirmed, revoked, readTimeout, helperTimeout, stale, handoffTimeout
         case clientStop, disconnect, suspended, watchdog, thermalPressure, closed, busy, recovery, incompatible
         case invalidTarget, hardware, manualMode, fanVerification, invalidInput, staleSample, stalled

@@ -38,7 +38,7 @@ Run the check before and after each interruption, then again several seconds lat
 | Quit normally with cooling on | Fans return to Auto while the app is closed. Reopening starts a fresh session after the helper and sensors pass their checks. |
 | Switch cooling off, quit and reopen | Fans stay in Auto and the app stays in monitoring mode. |
 | Force-quit only the app | The helper notices the lost connection and releases the fans. Reopening stays in monitoring mode. |
-| Pause the app while leaving the helper running | After six seconds without an update the helper's watchdog should release the fans. Allow for polling and hardware delays. Resuming the app must not reacquire them. |
+| Pause the app between successful updates while leaving the helper running | After six seconds without an update the helper should release the fans. Allow for polling and hardware delays. Confirm Auto during the pause. On resuming, check for a new session only after fresh temperature readings and an Auto check. Verify that turning off the switch cancels a pending retry. |
 | Sleep and wake | Check the handoff before sleep if observable, then confirm no override resumes on wake. |
 | Interrupt the helper | On restart, the helper should release only the fans it controlled. Confirm the root-owned record at `/private/var/db/software.ato.Fanato.Helper/fans.json` contains `[]` after restoration. Reserve this test for a dedicated test Mac. |
 

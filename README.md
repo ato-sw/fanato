@@ -32,6 +32,8 @@ With a 90 °C full-speed setting, a 75 °C CPU average and one 91 °C sensor rea
 
 **Waiting for GPU** means the fans are ready and Fanato is waiting for a valid GPU temperature. macOS still controls cooling. If you quit during this wait, turn adaptive cooling on again the next time you open Fanato.
 
+Adaptive cooling has no time limit. If a delayed update interrupts cooling, macOS takes over. Fanato checks the sensors and fan modes again before reconnecting. Switch off adaptive cooling at any time to cancel.
+
 Switch off cooling or quit Fanato to return control to macOS. After a clean quit with cooling on, Fanato can resume when you reopen it. After sleep or a sensor error, turn cooling back on manually.
 
 If you see **Fan control unconfirmed**, stop heavy work and check **Diagnostics**. Verify that every fan shows **Auto** before trying again.

@@ -1287,6 +1287,289 @@ private func thermalSample(_ gpu: Double) -> Snapshot {
     #expect(model.uncertain)
 }
 
+@MainActor private func rejectForWatchdog(_ model: Monitor, _ link: FakeLink) async throws {
+    await model.readSample { thermalSample(68) }
+    let reply = try #require(link.reply)
+    let expired = ControlReply(decision: nil, error: Session.revokedMessage, stopReason: .watchdog)
+    reply(try JSONEncoder().encode(expired))
+    await waitUntil { link.stopped != nil }
+}
+
+@Test(arguments: ["watchdog", "stale", "staleClean"])
+@MainActor func menuReconnectsAfterTimingGap(_ gap: String) async throws {
+    let reason = gap == "watchdog" ? "watchdog" : "stale"
+    let handoff = gap == "staleClean" ? nil : Session.watchdogMessage
+    let prefs = try RelaunchPreferences()
+    let log = temporaryCoolingLog()
+    defer {
+        prefs.clear()
+        try? FileManager.default.removeItem(at: log.directory)
+    }
+    let first = FakeLink(), next = FakeLink()
+    var clock = ContinuousClock.now
+    var checks = 0
+    let model = Monitor(demo: true, preferences: prefs.store, coolingLog: log,
+                        demoLink: { first.lost == nil ? first : next }, now: { clock },
+                        waitingForFanWake: { checks += 1; return checks == 2 })
+    let settings = Settings(sensor: .gpu, target: 66, fullSpeed: 92)
+    model.settings = settings
+    model.logCoolingData = true
+    model.start()
+    try await confirmFanCommand(model, first)
+    if reason == "watchdog" {
+        try await rejectForWatchdog(model, first)
+    } else {
+        clock += .seconds(6)
+        await model.readSample { thermalSample(68) }
+    }
+    let updates = reason == "watchdog" ? 2 : 1
+    #expect(model.stopping && model.state.decision == nil && model.state.pending == nil)
+    #expect(model.coolingRequested && model.reconnecting)
+    // A poll started before the handoff cannot supply the new session.
+    let reader = BlockedReader()
+    let poll = Task { await model.readSample { await reader.read() } }
+    await waitUntil { reader.pending != nil }
+    #expect(first.updates == updates && next.lost == nil && checks == 1)
+    first.stopped?(handoff)
+    await waitUntil { first.invalidated }
+    reader.pending?.resume(returning: thermalSample(69))
+    await poll.value
+    try #require(model.state.enabled)
+    #expect(!model.uncertain && !model.stopping && !prefs.armed)
+    #expect(next.lost == nil && checks == 1)
+
+    // The first fresh reading finds idle fans. Wait for an explicit Auto check.
+    await model.readSample { thermalSample(70) }
+    #expect(model.reconnecting && model.waitingForFans && next.lost == nil && checks == 2)
+    await model.readSample { thermalSample(71) }
+    #expect(!model.waitingForFans && next.updates == 1 && checks == 3)
+    #expect(first.updates == updates && model.reconnecting && model.state.decision == nil)
+    let request = try #require(next.request)
+    #expect(try JSONDecoder().decode(CoolingRequest.self, from: request).settings == settings)
+
+    // Old callbacks must not complete the replacement request or close its link.
+    first.lost?()
+    first.stopped?("Late failure")
+    first.reply?(try JSONEncoder().encode(ControlReply(decision: nil, error: "Late rejection")))
+    let decision = Decision(baseline: 38, rpms: [2500])
+    next.reply?(try JSONEncoder().encode(ControlReply(decision: decision, error: nil)))
+    await waitUntil { model.state.pending == nil }
+    #expect(model.state.enabled && model.state.decision == decision && model.error == nil)
+    #expect(!next.invalidated && !prefs.armed && !model.reconnecting && model.settings == settings)
+    model.stop()
+    next.stopped?(nil)
+    await waitUntil { next.invalidated }
+
+    let records = try await rows(in: log)
+    let starts = records.filter { $0.event == "start" }
+    let stop = try #require(records.first { $0.event == "stop" })
+    #expect(stop.reason == reason)
+    if reason == "watchdog" { #expect(stop.latencyMS == 0) }
+    #expect(records.first { $0.event == "handoff" }?.reason == (handoff == nil ? nil : "watchdog"))
+    #expect(starts.count == 2 && starts.last?.reason == "reconnect")
+    #expect(starts.first?.session != starts.last?.session)
+}
+
+@Test @MainActor func menuReconnectsWhenHelperExpiresDuringFanWrite() async throws {
+    final class Hardware: SessionHardware {
+        var milliseconds = 0
+        var writes = 0
+        var automatic = true
+
+        func snapshot() -> Snapshot { thermalSample(67) }
+        func apply(_ rpms: [Double]) { writes += 1; automatic = false }
+        func apply(_ rpms: [Double], whileSafe: () -> Bool) throws {
+            if milliseconds == 4_000 { milliseconds = 6_470 }
+            guard whileSafe() else { throw SMCError.readOnly }
+            apply(rpms)
+        }
+        func restore() { automatic = true }
+    }
+    let hw = Hardware()
+    let session = Session(open: { hw }, now: { Double(hw.milliseconds) / 1000 }, safe: { true })
+    let first = FakeLink(), next = FakeLink()
+    let start = ContinuousClock.now
+    let model = Monitor(demo: true, demoLink: { first.lost == nil ? first : next },
+                        now: { start + .milliseconds(hw.milliseconds) }, waitingForFanWake: {
+        #expect(hw.automatic)
+        return false
+    })
+    func send(_ link: FakeLink, _ client: Session.Client) async throws -> ControlReply {
+        await model.readSample { hw.snapshot() }
+        let request = try #require(link.request)
+        let result = session.update(client, request)
+        let reply = try #require(link.reply)
+        reply(try JSONEncoder().encode(result))
+        await waitUntil { model.state.pending == nil }
+        return result
+    }
+
+    model.start()
+    let client = session.connect()
+    let initial = try await send(first, client)
+    #expect(initial.decision != nil && model.state.decision == initial.decision && !hw.automatic)
+    hw.milliseconds = 4_000
+    let expired = try await send(first, client)
+    #expect(expired.stopReason == "watchdog" && model.reconnecting && hw.automatic && hw.writes == 1)
+    first.stopped?(session.stop(client))
+    await waitUntil { first.invalidated }
+    hw.milliseconds = 8_000
+    let replacement = session.connect()
+    let recovered = try await send(next, replacement)
+    #expect(recovered.decision != nil && model.state.decision == recovered.decision)
+    #expect(!model.reconnecting && !hw.automatic && hw.writes == 2)
+    model.stop()
+    next.stopped?(session.stop(replacement))
+    await waitUntil { next.invalidated }
+    #expect(hw.automatic)
+}
+
+@Test @MainActor func menuReconnectsAgainAfterAnotherConfirmedSession() async throws {
+    var links: [FakeLink] = []
+    let model = Monitor(demo: true, demoLink: {
+        let link = FakeLink()
+        links.append(link)
+        return link
+    })
+    model.start()
+    for index in 0...2 {
+        await model.readSample { thermalSample(67) }
+        try #require(links.count == index + 1)
+        let link = links[index]
+        try await confirmFanCommand(model, link)
+        #expect(link.updates == 1 && !model.reconnecting)
+        if index < 2 {
+            try await rejectForWatchdog(model, link)
+            link.stopped?(Session.watchdogMessage)
+        } else {
+            model.stop()
+            link.stopped?(nil)
+        }
+        await waitUntil { link.invalidated }
+    }
+    #expect(!model.state.enabled && !model.reconnecting)
+}
+
+@Test(arguments: ["off", "sleep", "quit", "sensor", "otherCopy"], ["handoff", "waiting", "replacement"])
+@MainActor func menuReconnectCancellation(_ cause: String, _ phase: String) async throws {
+    let prefs = try RelaunchPreferences()
+    defer { prefs.clear() }
+    let first = FakeLink(), next = FakeLink()
+    var checks = 0
+    let model = Monitor(demo: true, preferences: prefs.store,
+                        demoLink: { first.lost == nil ? first : next }, waitingForFanWake: {
+        checks += 1
+        return phase == "waiting" && checks == 2
+    })
+    model.start()
+    try await confirmFanCommand(model, first)
+    try await rejectForWatchdog(model, first)
+    if phase != "handoff" {
+        first.stopped?(Session.watchdogMessage)
+        await waitUntil { first.invalidated }
+        await model.readSample { thermalSample(70) }
+        #expect(model.waitingForFans == (phase == "waiting"))
+        #expect((model.state.pending != nil) == (phase == "replacement"))
+    }
+    #expect(model.coolingRequested && model.reconnecting)
+    switch cause {
+    case "off": model.stop()
+    case "sleep": model.suspend()
+    case "quit": model.beginQuit()
+    case "sensor": await model.readSample { nil }
+    default: prefs.launch(FakeLink()).start()
+    }
+    if phase == "handoff" {
+        first.stopped?(Session.watchdogMessage)
+        await waitUntil { first.invalidated }
+    } else if phase == "replacement" {
+        let decision = Decision(baseline: 38, rpms: [2500])
+        next.reply?(try JSONEncoder().encode(ControlReply(decision: decision, error: nil)))
+        await waitUntil { next.stopped != nil }
+        next.stopped?(nil)
+        await waitUntil { next.invalidated }
+    }
+    if cause == "sleep" { model.resume() }
+    for _ in 0..<3 { await model.readSample { thermalSample(68) } }
+    #expect(!model.coolingRequested && !model.reconnecting && !model.waitingForFans)
+    #expect(first.updates == 2 && next.updates == (phase == "replacement" ? 1 : 0))
+    if cause == "off" { #expect(model.error == nil) }
+    model.beginQuit()
+    model.willTerminate()
+    #expect(!prefs.armed)
+}
+
+@Test(arguments: ["lost", "pressure", "unconfirmed", "manual", "missingGPU", "revoked", "staleRevoked", "nil"])
+@MainActor func menuReconnectRequiresSafeHandoffAndPreflight(_ cause: String) async throws {
+    let first = FakeLink(), next = FakeLink()
+    var clock = ContinuousClock.now
+    var checks = 0
+    let model = Monitor(demo: true, demoLink: { first.lost == nil ? first : next }, now: { clock }, waitingForFanWake: {
+        checks += 1
+        if checks == 2 && cause == "manual" { throw FanControlError(0, "Manual", conflict: true) }
+        return false
+    })
+    model.start()
+    try await confirmFanCommand(model, first)
+    if cause == "staleRevoked" {
+        clock += .seconds(6)
+        await model.readSample { thermalSample(68) }
+    } else {
+        try await rejectForWatchdog(model, first)
+    }
+    switch cause {
+    case "lost": first.lost?()
+    case "pressure": first.stopped?(Session.pressureMessage)
+    case "unconfirmed": first.stopped?("Restore failed")
+    case "revoked", "staleRevoked": first.stopped?(Session.revokedMessage)
+    case "nil": first.stopped?(nil)
+    default: first.stopped?(Session.watchdogMessage)
+    }
+    await waitUntil { first.invalidated }
+    first.stopped?(nil) // A late success must not undo a failed handoff.
+    await model.readSample {
+        if cause == "missingGPU" { return Snapshot(temperatures: [.cpu: 63], fans: thermalSample(60).fans) }
+        return thermalSample(67)
+    }
+    await model.readSample { thermalSample(68) }
+    #expect(!model.state.enabled && !model.reconnecting && next.lost == nil)
+    #expect(model.uncertain == (cause == "lost" || cause == "unconfirmed"))
+    #expect(model.error != nil)
+}
+
+@Test(arguments: ["firstUpdate", "legacy", "suspended", "pressure", "busy", "manual", "pending", "inconsistent"])
+@MainActor func menuReconnectRequiresConfirmedTimingFailure(_ cause: String) async throws {
+    let first = FakeLink(), next = FakeLink()
+    var clock = ContinuousClock.now
+    let model = Monitor(demo: true, demoLink: { first.lost == nil ? first : next }, now: { clock })
+    model.start()
+    if cause != "firstUpdate" { try await confirmFanCommand(model, first) }
+    await model.readSample { thermalSample(68) }
+    let reply = try #require(first.reply)
+    if cause == "pending" {
+        clock += .seconds(6)
+        await model.readSample { thermalSample(69) }
+    }
+    let reason: Session.StopReason? = switch cause {
+    case "legacy": nil
+    case "suspended": .suspended
+    case "pressure": .thermalPressure
+    case "busy": .busy
+    default: .watchdog
+    }
+    let inconsistent = cause == "inconsistent"
+    let failure = ControlReply(decision: inconsistent ? Decision(baseline: 38, rpms: [2500]) : nil,
+                               error: inconsistent ? nil : Session.revokedMessage,
+                               conflictingFan: cause == "manual" ? 0 : nil, stopReason: reason)
+    reply(try JSONEncoder().encode(failure))
+    await waitUntil { first.stopped != nil }
+    #expect(!model.reconnecting)
+    first.stopped?(Session.watchdogMessage)
+    await waitUntil { first.invalidated }
+    await model.readSample { thermalSample(67) }
+    #expect(!model.state.enabled && !model.reconnecting && next.lost == nil)
+}
+
 @Test @MainActor func menuStaleSamplesDisarm() async throws {
     var instant = ContinuousClock.now
     let model = Monitor(demo: true, now: { instant })

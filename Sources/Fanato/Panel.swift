@@ -56,14 +56,14 @@ struct Panel: View {
             Divider()
             TemperatureSlider(settings: $model.settings).tint(coral)
             VStack(alignment: .leading, spacing: 8) {
-                Toggle(isOn: Binding(get: { model.state.enabled || model.resumePending }, set: { $0 ? model.start() : model.stop() })) {
+                Toggle(isOn: Binding(get: { model.coolingRequested }, set: { $0 ? model.start() : model.stop() })) {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("Adaptive cooling").fontWeight(.semibold)
                         Text(owner).font(.callout).foregroundStyle(.secondary)
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }.toggleStyle(.switch).tint(coral)
                     .help("Quitting returns fan control to macOS. Leave this on to resume after a clean quit. Cooling won’t resume if GPU readings are unavailable when you quit.")
-                    .disabled(!model.state.enabled && !model.resumePending && ((!model.demo && (!model.canUseHelper || model.status != .enabled)) ||
+                    .disabled(!model.coolingRequested && ((!model.demo && (!model.canUseHelper || model.status != .enabled)) ||
                               !model.canRequestCooling || model.stopping))
                 if let error = model.error {
                     Text(error).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
@@ -99,6 +99,7 @@ struct Panel: View {
         if model.resumePending { return "Checking sensors…" }
         if model.waitingForGPU { return "Waiting for GPU" }
         if model.waitingForFans { return "Waiting for fans" }
+        if model.reconnecting { return "Reconnecting after a delay…" }
         if model.state.enabled { return model.state.decision == nil ? "Starting…" : "Fanato controls the fans" }
         return "Monitoring only"
     }

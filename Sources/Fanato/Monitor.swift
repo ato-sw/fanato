@@ -219,6 +219,10 @@ enum SignatureCheck: Equatable {
     private(set) var status: SMAppService.Status = .notRegistered
     private(set) var error: String?
     private(set) var stopping = false
+    // In-memory only, from the interruption through the first new decision.
+    private(set) var reconnecting = false
+    var coolingRequested: Bool { state.enabled || resumePending || reconnecting }
+    @ObservationIgnored private var activity: NSObjectProtocol?
     private(set) var uncertain = false
     private var service: SMAppService { .daemon(plistName: FanatoID.helper + ".plist") }
     private let read: @MainActor () async throws -> Snapshot?
@@ -336,9 +340,11 @@ enum SignatureCheck: Equatable {
         resumeOwner = nil
     }
 
-    private func record(_ event: CoolingLogEntry.Event, reason: CoolingLogEntry.Reason? = nil) {
+    private func record(_ event: CoolingLogEntry.Event, reason: CoolingLogEntry.Reason? = nil,
+                        latencyMS: Double? = nil) {
         guard logCoolingData else { return }
-        coolingLog?.record(.init(event, session: session, settings: settings, sample: sample, reason: reason))
+        coolingLog?.record(.init(event, session: session, settings: settings, sample: sample,
+                                 latencyMS: latencyMS, reason: reason))
     }
 
     // Keep context before and after control. Capture faults and recoveries
@@ -380,12 +386,17 @@ enum SignatureCheck: Equatable {
         guard !demo, !quitting, poll == nil else { return }
         poll = Task {
             while !Task.isCancelled {
+                let started = ContinuousClock.now
                 let pending = state.pending
                 await readSample(read)
                 // If an acknowledgement outlasts a poll, leave room for the
                 // next hardware transaction before the six-second watchdog.
                 let skipped = pending != nil && state.pending == pending
-                try? await Task.sleep(for: skipped ? .milliseconds(500) : .seconds(2))
+                // Count the read against the active poll interval. Keep a
+                // minimum pause even after a slow read, never catch up in bursts.
+                let earliest = ContinuousClock.now + .milliseconds(500)
+                let next = session == nil ? ContinuousClock.now + .seconds(2) : started + .seconds(2)
+                try? await Task.sleep(until: skipped ? earliest : max(earliest, next), clock: .continuous)
             }
         }
     }
@@ -450,7 +461,9 @@ enum SignatureCheck: Equatable {
             state.start()
         }
         let fault: CoolingLogEntry.Reason? = blocker == nil ? nil : (pressure ? .thermalPressure : .sensor)
-        guard state.enabled else {
+        // A bad reading while the previous connection is handing off must
+        // cancel a reconnect, even though the session itself is already off.
+        guard state.enabled || reconnecting else {
             if inactiveGPU, !hot, case .failure(let error) = wake {
                 blocker = error.localizedDescription
                 recordMonitoring(reason: SMCHardware.conflictingFan(error) == nil ? .hardware : .manualMode)
@@ -459,7 +472,7 @@ enum SignatureCheck: Equatable {
             recordMonitoring(reason: fault)
             return
         }
-        let checkIdle = inactiveGPU && startRequest != nil && session == nil && !hot
+        let checkIdle = inactiveGPU && startRequest != nil && session == nil && !hot && !reconnecting
         guard (blocker == nil && reading != nil) || checkIdle else {
             stop(blocker, reason: fault ?? .sensor, logReason: pressure ? nil : readFailure.map(Self.sensorLogReason))
             return
@@ -474,10 +487,10 @@ enum SignatureCheck: Equatable {
             finishPreflight(wake)
             return
         }
-        // A delayed poll may arrive after the helper's six-second watchdog.
-        // Even a successful stop then says nothing about the previous session.
+        // Never send a command on a possibly expired connection. An
+        // outstanding update could have failed for a non-timing reason.
         if let heartbeat, now() - heartbeat >= .seconds(6) {
-            stop("Cooling monitoring timed out. Turn adaptive cooling on again.", reason: .stale)
+            interrupt("Cooling monitoring timed out. Turn adaptive cooling on again.", reason: .stale)
             return
         }
         update()
@@ -503,7 +516,9 @@ enum SignatureCheck: Equatable {
     func beginQuit() {
         guard !quitting else { return }
         quitting = true
-        if blocker == nil && (resumePending || (waitingForFans && !uncertain)) {
+        if reconnecting {
+            relaunch = .none
+        } else if blocker == nil && (resumePending || (waitingForFans && !uncertain)) {
             // A pending relaunch or confirmed idle wait has no fans to release.
             relaunch = .cleanExit
         } else if state.enabled, !uncertain, session != nil, let heartbeat, now() - heartbeat < .seconds(6),
@@ -655,10 +670,14 @@ enum SignatureCheck: Equatable {
         }
         link.activate(onLoss: lost)
         connection = link
+        if !demo {
+            activity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep,
+                                                             reason: "Monitor adaptive fan control")
+        }
         heartbeat = now()
         state.start()
         lastMonitorLog = nil
-        record(.start, reason: relaunch == .restoring ? .relaunch : nil)
+        record(.start, reason: reconnecting ? .reconnect : (relaunch == .restoring ? .relaunch : nil))
     }
 
     func update() {
@@ -718,12 +737,24 @@ enum SignatureCheck: Equatable {
                     self.stop("Fan mode changed. " + Self.manualAdvice, reason: reason ?? .conflict)
                     return
                 }
-                guard let result = reply?.decision, reply?.error == nil, reply?.conflictingFan == nil else {
+                if reason == .watchdog, reply?.error == Session.revokedMessage,
+                   reply?.decision == nil, reply?.conflictingFan == nil {
+                    self.interrupt(Session.revokedMessage, reason: .watchdog,
+                                   latencyMS: (self.now() - sent) / .milliseconds(1))
+                    return
+                }
+                guard let result = reply?.decision, reply?.error == nil, reply?.conflictingFan == nil,
+                      reply?.stopReason == nil else {
                     self.stop(reply?.error ?? "Invalid helper response.",
                               reason: reason ?? (reply?.error == nil ? .invalidReply : .helperRejected),
                               logReason: "Helper rejected the update or returned an invalid response.")
                     return
                 }
+                if self.reconnecting && !self.canReconnect {
+                    self.stop("Fanato no longer has permission to resume cooling.", reason: .helperUnavailable)
+                    return
+                }
+                self.reconnecting = false
                 self.uncertain = false
                 self.state.complete(token, decision: result)
                 if self.relaunch == .restoring { self.relaunch = .none }
@@ -736,28 +767,57 @@ enum SignatureCheck: Equatable {
         }
     }
 
+    private var canReconnect: Bool {
+        !quitting && !uncertain && (preferences == nil || ownsRelaunch) &&
+            (demo ? demoLink != nil : canUseHelper && service.status == .enabled)
+    }
+
+    // Only these two timing paths retain intent. Never retry a failed
+    // first update or infer a watchdog from a handoff message alone.
+    private func interrupt(_ message: String, reason: CoolingLogEntry.Reason, latencyMS: Double? = nil) {
+        guard state.decision != nil, canReconnect, reason == .watchdog || state.pending == nil else {
+            stop(message, reason: reason)
+            return
+        }
+        reconnecting = true
+        endSession(reason: reason, latencyMS: latencyMS)
+    }
+
     // Keep the full error in the panel. Do not publish free-form SMC or
     // helper errors to the system log.
     func stop(_ message: String? = nil, reason: CoolingLogEntry.Reason = .user, logReason: String? = nil) {
+        let cancelReconnect = reconnecting
+        reconnecting = false
         startRequest = nil
         if preflightWait != nil { lastMonitorLog = nil }
         preflightWait = nil
-        if reason != .quit {
-            if state.enabled || reason == .user || resumePending { clearSavedRelaunch() }
+        if reason != .quit || cancelReconnect {
+            if state.enabled || reason == .user || resumePending || cancelReconnect { clearSavedRelaunch() }
             relaunch = .none
         }
-        guard state.enabled else { return }
-        state.stop()
-        heartbeat = nil
-        record(.stop, reason: reason)
+        guard state.enabled || cancelReconnect else { return }
         if let message {
             error = message
             if !demo { Self.log.notice("Cooling stopped. \(logReason ?? message, privacy: .public)") }
         }
-        if !stopping { handoff() }
+        if !stopping { endSession(reason: reason) }
     }
 
-    private func handoff() {
+    private func endActivity() {
+        if let activity {
+            ProcessInfo.processInfo.endActivity(activity)
+            self.activity = nil
+        }
+    }
+
+    private func endSession(reason: CoolingLogEntry.Reason, latencyMS: Double? = nil) {
+        state.stop()
+        heartbeat = nil
+        record(.stop, reason: reason, latencyMS: latencyMS)
+        handoff(timingReason: reconnecting ? reason : nil)
+    }
+
+    private func handoff(timingReason: CoolingLogEntry.Reason?) {
         replyTimeout?.cancel()
         guard let id = session else { return }
         stopping = true
@@ -767,7 +827,7 @@ enum SignatureCheck: Equatable {
         connection?.proxy?.stop { @Sendable [weak self] failure in
             Task { @MainActor in
                 if ContinuousClock.now < deadline {
-                    self?.finish(id, failure: failure)
+                    self?.finish(id, failure: failure, timingReason: timingReason)
                 } else {
                     self?.finish(id, failure: timeoutMessage, reason: .handoffTimeout)
                 }
@@ -779,12 +839,14 @@ enum SignatureCheck: Equatable {
         }
     }
 
-    private func finish(_ id: UUID, failure: String?, reason: CoolingLogEntry.Reason? = nil) {
+    private func finish(_ id: UUID, failure: String?, reason: CoolingLogEntry.Reason? = nil,
+                        timingReason: CoolingLogEntry.Reason? = nil) {
         guard session == id else { return }
+        endActivity()
         relaunch = stopping && relaunch == .handingOff(nil) && failure == nil ? .cleanExit : .none
-        if relaunch == .none && ownsRelaunch { clearSavedRelaunch() }
         let outcome: CoolingLogEntry.Reason? = switch failure {
         case nil: nil
+        case Session.watchdogMessage: .watchdog
         case Session.revokedMessage: .revoked
         case Session.pressureMessage: .thermalPressure
         default: reason ?? .handoffUnconfirmed
@@ -797,8 +859,28 @@ enum SignatureCheck: Equatable {
         state.stop()
         heartbeat = nil
         stopping = false
-        uncertain = failure != nil && failure != Session.revokedMessage && failure != Session.pressureMessage
+        uncertain = failure != nil && failure != Session.revokedMessage &&
+            failure != Session.watchdogMessage && failure != Session.pressureMessage
         preflightToken = uncertain ? nil : UUID()
+        // Older helpers use the same revocation for sleep and expiry. A
+        // clean stop suffices only for an app-side delay with no update pending.
+        if timingReason != nil && (failure == Session.watchdogMessage || (timingReason == .stale && failure == nil)) {
+            // Cancellation during handoff wins. Keep its message, if any.
+            guard reconnecting else { return }
+            guard canReconnect else {
+                stop("Fanato no longer has permission to resume cooling.", reason: .helperUnavailable)
+                return
+            }
+            // A poll already underway captured a different request. Only a
+            // later poll may check fan modes and create a fresh connection.
+            startRequest = UUID()
+            state.start()
+            error = nil
+            return
+        }
+        if reconnecting && failure == nil { error = Session.revokedMessage }
+        reconnecting = false
+        if relaunch == .none && ownsRelaunch { clearSavedRelaunch() }
         if let failure, failure != error {
             error = [failure, error].compactMap { $0 }.joined(separator: " ")
             if !demo { Self.log.notice("Cooling session ended. Handoff uncertain = \(self.uncertain, privacy: .public)") }

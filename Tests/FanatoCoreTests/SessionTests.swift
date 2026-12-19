@@ -47,6 +47,27 @@ private final class Fake: SessionHardware {
 }
 
 struct SessionTests {
+    @Test func regularRenewalsKeepOneSessionAliveForADay() {
+        let hw = Fake(), session = hw.session(), client = session.connect()
+        let request = hw.request
+        let day = 24 * 60 * 60
+        for second in stride(from: 0, through: day, by: 2) {
+            hw.now = Double(second)
+            session.tick()
+            let reply = session.update(client, request)
+            guard reply.decision != nil, reply.error == nil, reply.stopReason == nil else {
+                Issue.record("Cooling stopped after \(second) seconds with \(String(describing: reply))")
+                return
+            }
+        }
+        #expect(hw.writes == day / 2 + 1)
+        #expect(hw.restores == 1) // Initial recovery only.
+        hw.now += 6
+        session.tick()
+        #expect(hw.restores == 2 && hw.applied == nil)
+        #expect(session.stop(client) == Session.watchdogMessage)
+    }
+
     @Test func recordsOneStartAndOneStopAcrossChangingPeaks() {
         let hw = Fake()
         var events: [Session.Event] = []
@@ -206,7 +227,9 @@ struct SessionTests {
         #expect(hw.restores == 2)
         #expect(hw.writes == 1)
         hw.hot = false
-        #expect(s.stop(a) == reason)
+        // A healthy read delayed past the deadline can recover. A missing
+        // sensor that triggers a slow restore must never authorize a retry.
+        #expect(s.stop(a) == (timeout && !duringRestore ? Session.watchdogMessage : reason))
     }
 
     @Test(arguments: [true, false], [true, false])
@@ -218,7 +241,7 @@ struct SessionTests {
             s.tick()
             hw.hot = false
         }
-        #expect(s.stop(a) == (timeout ? Session.revokedMessage : Session.pressureMessage))
+        #expect(s.stop(a) == (timeout ? Session.watchdogMessage : Session.pressureMessage))
         #expect(hw.restores == 2)
         #expect(hw.writes == 1)
     }
@@ -304,9 +327,64 @@ struct SessionTests {
         #expect(s.update(a, hw.request).decision != nil)
         hw.now = 6
         if timerFirst { s.tick() }
-        #expect(s.update(a, hw.request).error != nil)
+        let reply = s.update(a, hw.request)
+        #expect(reply.error == Session.revokedMessage && reply.stopReason == "watchdog")
+        #expect(reply.decision == nil && hw.applied == nil)
+        #expect(s.stop(a) == Session.watchdogMessage)
         #expect(hw.restores == 2)
         #expect(hw.writes == 1)
+    }
+
+    @Test(arguments: [true, false], [true, false])
+    func sleepPreventsWatchdogRetry(expiredBeforeSleep: Bool, wokeBeforeStop: Bool) {
+        let hw = Fake(), session = hw.session(), client = session.connect()
+        #expect(session.update(client, hw.request).decision != nil)
+        if expiredBeforeSleep {
+            hw.now = 6
+            session.tick()
+            #expect(session.update(client, hw.request).stopReason == "watchdog")
+        }
+        #expect(session.suspend())
+        hw.now += 60
+        if wokeBeforeStop { session.wake() }
+        #expect(session.stop(client) == Session.revokedMessage)
+        #expect(hw.applied == nil && hw.writes == 1)
+    }
+
+    @Test(arguments: ["noDecision", "sensor", "write", "pressure", "failedRestore", "otherOwner", "disconnect"])
+    func watchdogCannotAuthorizeRetryAfterFault(_ cause: String) throws {
+        let hw = Fake(), session = hw.session(), client = session.connect()
+        if cause != "noDecision" {
+            try #require(session.update(client, hw.request).decision != nil)
+        }
+        hw.now = 2
+        switch cause {
+        case "sensor", "write":
+            if cause == "sensor" {
+                hw.gpu = .nan
+                hw.duringSnapshot = { [unowned hw] in hw.now = 6 }
+            } else {
+                hw.failWrite = true
+                hw.duringRestore = { [unowned hw] in hw.now = 6 }
+            }
+            #expect(session.update(client, hw.request).decision == nil)
+        default:
+            hw.now = 6
+            hw.failRestore = cause == "failedRestore"
+            hw.hot = cause == "pressure"
+            session.tick()
+            hw.hot = false
+            hw.failRestore = false
+            session.tick()
+            if cause == "otherOwner" {
+                let other = session.connect()
+                #expect(session.update(other, hw.request).decision != nil)
+            }
+            if cause == "disconnect" { session.disconnect(client) }
+        }
+        let message = try #require(session.stop(client))
+        #expect(message != Session.watchdogMessage)
+        #expect((hw.applied != nil) == (cause == "otherOwner"))
     }
 
     @Test func recoveryBlocksWritesAndRetries() {

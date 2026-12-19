@@ -18,6 +18,14 @@ The first launch monitors the Mac. On quit, the client stops polling, asks the h
 
 The app consumes the request once. A fresh sample, valid settings, an authorized helper and the usual fan ownership checks are required. A failed check leaves control off. Switching off, sleeping, losing the helper or quitting after a fault does not schedule a restart. Opening another window on a running app never starts a second session. Demo mode is isolated from real preferences.
 
+## Recovering from a delayed update
+
+An active session has no maximum duration. Each successful update renews the helper’s six-second watchdog. If updates stop, the helper gives control back to macOS. The expired connection cannot command the fans again.
+
+After a confirmed timing interruption in an established session, the app remembers the request to cool in memory. It waits for the old connection to close, then uses the normal startup checks with fresh temperatures, the current settings and a new connection. The old controller’s history and RPM requests are discarded. If the fans are idle, macOS still decides when to start them.
+
+Switching off, quitting or sleeping cancels the retry. A sensor fault, high thermal pressure, conflicting fan controller or unconfirmed handoff also prevents automatic recovery. Older helpers can report the same interruption for sleep and timeout. Fanato leaves cooling off when it receives that ambiguous reply. The log records the interrupted session and labels the new start with `reconnect`.
+
 ## Waiting for stopped fans
 
 Two MacBook Pro models (Mac14,6 and MacBookPro18,2) reported uppercase fan mode keys with value 3 while speed and target were both zero. Fanato treats that combination as idle during startup. It waits for Auto without writing to the controller. On Mac14,6 both fans later entered Auto on their own. We have no guarantee that every Mac will do so or that it will happen before the selected temperature. See the [mode observations](hardware-notes.md#returning-control-to-macos).
